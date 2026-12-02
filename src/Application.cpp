@@ -204,7 +204,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     if (smallIcon_) SendMessageW(mainWindow_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
 
     windowModes_.Initialize(mainWindow_, &state_.settings, state_.session.normalRect,
-        state_.session.maximized, chromeHeight_,
+        state_.session.maximized, chromeHeight_, Scale(kResizeBorderDip),
         [this](bool visible) { ShowChrome(visible); },
         [this]() { LayoutMainControls(); });
     hotkeysStarted_ = hotkeys_.Start(mainWindow_, &state_.hotkeys,
@@ -345,7 +345,10 @@ void Application::LayoutMainControls() {
         const int navigationY = tabRowHeight_;
         const int navigationButtonHeight = navigationRowHeight_ - Scale(8);
         const int gap = Scale(5);
-        const int margin = Scale(7);
+        // These margins are the horizontal extent of the resize border. Any
+        // control that reaches closer to the side would own the band pixels and
+        // block the edge drag again, which is why they are not plain numbers.
+        const int margin = Scale(kResizeBorderDip);
         const int smallWidth = Scale(34);
         const int textWidth = Scale(52);
         const bool compact = width < Scale(480);
@@ -356,7 +359,7 @@ void Application::LayoutMainControls() {
         }
         ShowWindow(goButton_, SW_SHOWNA);
         if (compact) {
-            const int compactMargin = Scale(4);
+            const int compactMargin = Scale(kResizeBorderDip);
             const int compactGoWidth = Scale(38);
             const int goX = std::max(compactMargin, width - compactMargin - compactGoWidth);
             MoveWindow(goButton_, goX, navigationY + Scale(4), compactGoWidth,
@@ -479,6 +482,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_DPICHANGED: {
         UpdateDpi(HIWORD(wParam));
         windowModes_.SetChromeHeight(chromeHeight_);
+        windowModes_.SetContentBorder(Scale(kResizeBorderDip));
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);
         SetWindowPos(window, nullptr, suggested->left, suggested->top,
                      suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -838,7 +842,8 @@ LRESULT Application::ResizeHitTest(POINT clientPoint) const {
     RECT client{};
     GetClientRect(mainWindow_, &client);
     if (client.right <= 0 || client.bottom <= 0) return HTCLIENT;
-    const int edge = Scale(kResizeBorderDip);
+    const int edge = windowModes_.ContentBorder();
+    if (edge <= 0) return HTCLIENT;
     const bool left = clientPoint.x < edge;
     const bool right = clientPoint.x >= client.right - edge;
     const bool top = clientPoint.y < edge;
@@ -1250,11 +1255,11 @@ void Application::ResizeWebView() {
     // The WebView2 host is a child HWND that answers WM_NCHITTEST with HTCLIENT
     // for every pixel it owns, so the frame only receives the mouse over the
     // pixels the WebView does not cover. Leaving the resize border to the frame
-    // is what makes the left, right and bottom edges draggable at all; an
-    // immersive or seamless-maximized window has no reachable border and must
-    // stay flush with the screen edge.
-    if (!windowModes_.IsImmersive() && !windowModes_.IsSeamlessMaximized()) {
-        const int edge = Scale(kResizeBorderDip);
+    // is what makes the left, right and bottom edges draggable at all. Immersion
+    // shows the page full-bleed and its window is already the content rectangle,
+    // and a seamless-maximized window has no reachable border either.
+    const int edge = windowModes_.IsImmersive() ? 0 : windowModes_.ContentBorder();
+    if (edge > 0) {
         bounds.left += edge;
         bounds.right -= edge;
         bounds.bottom -= edge;

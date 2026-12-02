@@ -86,16 +86,21 @@ bool HasPresetNameConflict(const std::vector<std::wstring>& names,
 
 RECT CalculateRestoredDragRect(const RECT& maximizedRect, const RECT& normalRect,
                                POINT cursor, const RECT& workArea, int chromeHeight);
-SIZE CalculateAspectFitWindowSize(int preferredWidth, int chromeHeight, double aspectRatio,
-                                  int maximumWidth, int maximumHeight);
+// contentBorder is the frame band kept outside the WebView on the left, right
+// and bottom edges, so the page viewport is smaller than the window. Every
+// window<->viewport conversion must pass it or the two drift apart.
+SIZE CalculateAspectFitWindowSize(int preferredWidth, int chromeHeight, int contentBorder,
+                                  double aspectRatio, int maximumWidth, int maximumHeight);
 bool ShouldApplyVideoFullscreenFit(WindowMode visibleMode, bool webFullscreen,
                                    bool autoFitEnabled, double aspectRatio);
 RECT PositionAspectFitRect(const RECT& currentRect, SIZE targetSize,
                            const RECT& monitorRect, const RECT& workArea,
                            int edgeThreshold);
 RECT ConstrainAspectSizingRect(RECT proposedRect, UINT sizingEdge, int chromeHeight,
-                               double aspectRatio);
+                               int contentBorder, double aspectRatio);
+// Immersion hides the chrome and the frame, so the returned window rect is the
+// normal-mode content rectangle: the viewport is not resized on the switch.
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
-                            int chromeHeight, int snapThreshold);
+                            int chromeHeight, int contentBorder, int snapThreshold);
 
 } // namespace xiaochuang

@@ -14,7 +14,7 @@ public:
     using LayoutCallback = std::function<void()>;
 
     void Initialize(HWND window, AppSettings* settings, RECT normalRect, bool maximized,
-                    int chromeHeight, VisibilityCallback chromeVisibility,
+                    int chromeHeight, int contentBorder, VisibilityCallback chromeVisibility,
                     LayoutCallback layoutCallback);
     void Shutdown();
 
@@ -27,6 +27,9 @@ public:
     bool IsHidden() const noexcept { return hidden_; }
     bool IsWebFullscreen() const noexcept { return webFullscreen_; }
     const RECT& NormalRect() const noexcept { return normalRect_; }
+    // Frame band kept outside the WebView on the left, right and bottom edges.
+    // Zero while maximized, because that mode has no draggable border.
+    int ContentBorder() const noexcept { return IsSeamlessMaximized() ? 0 : contentBorder_; }
 
     void ToggleMaximized();
     void ToggleImmersion();
@@ -34,6 +37,9 @@ public:
     void SetHidden(bool hidden);
     void SetSystemTray(bool enabled);
     void SetChromeHeight(int chromeHeight) noexcept { chromeHeight_ = chromeHeight; }
+    void SetContentBorder(int contentBorder) noexcept {
+        contentBorder_ = contentBorder < 0 ? 0 : contentBorder;
+    }
     void EnterWebFullscreen();
     void LeaveWebFullscreen();
     void FitWebFullscreenAspect(double aspectRatio);
@@ -65,6 +71,7 @@ private:
     WindowMode visibleMode_ = WindowMode::Normal;
     WindowMode returnFromImmersion_ = WindowMode::Normal;
     int chromeHeight_ = 82;
+    int contentBorder_ = 0;
     bool hidden_ = false;
     bool systemTray_ = false;
     bool webFullscreen_ = false;

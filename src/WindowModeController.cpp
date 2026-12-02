@@ -20,13 +20,14 @@ constexpr COLORREF kDwmColorNone = 0xFFFFFFFEU;
 }
 
 void WindowModeController::Initialize(HWND window, AppSettings* settings, RECT normalRect,
-                                      bool maximized, int chromeHeight,
+                                      bool maximized, int chromeHeight, int contentBorder,
                                       VisibilityCallback chromeVisibility,
                                       LayoutCallback layoutCallback) {
     window_ = window;
     settings_ = settings;
     normalRect_ = EnsureVisible(normalRect);
     chromeHeight_ = chromeHeight;
+    contentBorder_ = contentBorder < 0 ? 0 : contentBorder;
     chromeVisibility_ = std::move(chromeVisibility);
     layoutCallback_ = std::move(layoutCallback);
     systemTray_ = settings ? settings->useSystemTray : false;
@@ -145,7 +146,7 @@ void WindowModeController::FitWebFullscreenAspect(double aspectRatio) {
     const RECT monitor = CurrentMonitorRect(false);
     const RECT work = CurrentMonitorRect(true);
     const SIZE target = CalculateAspectFitWindowSize(
-        current.right - current.left, chromeHeight_, aspectRatio,
+        current.right - current.left, chromeHeight_, ContentBorder(), aspectRatio,
         monitor.right - monitor.left, monitor.bottom - monitor.top);
     const RECT desired = PositionAspectFitRect(
         current, target, monitor, work, settings_ ? settings_->snapThreshold : 0);
@@ -162,8 +163,11 @@ bool WindowModeController::ConstrainWebFullscreenSizing(UINT sizingEdge, RECT* s
         return false;
     }
     const int visibleChromeHeight = IsImmersive() ? 0 : chromeHeight_;
+    // Immersion and seamless maximization show the page full-bleed, so the
+    // content rectangle has no frame band to compensate for there.
+    const int visibleContentBorder = IsImmersive() ? 0 : ContentBorder();
     *sizingRect = ConstrainAspectSizingRect(*sizingRect, sizingEdge, visibleChromeHeight,
-                                            webFullscreenAspect_);
+                                            visibleContentBorder, webFullscreenAspect_);
     return true;
 }
 
@@ -356,9 +360,14 @@ void WindowModeController::ApplyVisibleMode(WindowMode mode, bool restoreGeometr
     UINT positionFlags = SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     if (immersive) {
         if (restoreGeometry) {
+            // Immersion keeps whatever the page viewport was before the switch,
+            // so the border only applies when the source window owned one: a
+            // seamless-maximized window is full-bleed and must not be trimmed.
+            const int sourceBorder = returnFromImmersion_ == WindowMode::Normal
+                ? contentBorder_ : 0;
             const RECT rect = CalculateImmersionRect(
                 preImmersionRect_, CurrentMonitorRect(false), chromeHeight_,
-                settings_->snapThreshold);
+                sourceBorder, settings_->snapThreshold);
             SetWindowPos(window_, HWND_TOPMOST, rect.left, rect.top,
                          rect.right - rect.left, rect.bottom - rect.top,
                          positionFlags);

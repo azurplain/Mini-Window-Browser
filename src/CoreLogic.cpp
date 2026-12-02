@@ -200,19 +200,28 @@ RECT CalculateRestoredDragRect(const RECT& maximizedRect, const RECT& normalRect
     return RECT{left, top, left + width, top + height};
 }
 
-SIZE CalculateAspectFitWindowSize(int preferredWidth, int chromeHeight, double aspectRatio,
-                                  int maximumWidth, int maximumHeight) {
+SIZE CalculateAspectFitWindowSize(int preferredWidth, int chromeHeight, int contentBorder,
+                                  double aspectRatio, int maximumWidth, int maximumHeight) {
     maximumWidth = std::max(1, maximumWidth);
     maximumHeight = std::max(1, maximumHeight);
     if (!std::isfinite(aspectRatio) || aspectRatio <= 0.05 || aspectRatio >= 20.0) {
         return SIZE{std::clamp(preferredWidth, 1, maximumWidth), maximumHeight};
     }
+    chromeHeight = std::max(0, chromeHeight);
+    contentBorder = std::max(0, contentBorder);
+    // The video only gets the content rectangle, which is narrower than the
+    // window by the border on both sides and shorter by one border at the
+    // bottom. Sizing the window as width/aspect therefore letterboxes, so the
+    // border is subtracted before the ratio is applied and added back after.
+    const int vertical = chromeHeight + contentBorder;
+    const int horizontal = contentBorder * 2;
     int width = std::clamp(preferredWidth, 1, maximumWidth);
-    int height = chromeHeight + static_cast<int>(std::lround(width / aspectRatio));
+    int height = vertical + static_cast<int>(std::lround(
+        std::max(1, width - horizontal) / aspectRatio));
     if (height > maximumHeight) {
         height = maximumHeight;
-        width = std::min(maximumWidth, std::max(1,
-            static_cast<int>(std::lround(std::max(1, height - chromeHeight) * aspectRatio))));
+        width = std::min(maximumWidth, std::max(1, horizontal +
+            static_cast<int>(std::lround(std::max(1, height - vertical) * aspectRatio))));
     }
     return SIZE{width, std::clamp(height, 1, maximumHeight)};
 }
@@ -259,22 +268,26 @@ RECT PositionAspectFitRect(const RECT& currentRect, SIZE targetSize,
 }
 
 RECT ConstrainAspectSizingRect(RECT proposedRect, UINT sizingEdge, int chromeHeight,
-                               double aspectRatio) {
+                               int contentBorder, double aspectRatio) {
     if (!std::isfinite(aspectRatio) || aspectRatio <= 0.05 || aspectRatio >= 20.0) {
         return proposedRect;
     }
 
     chromeHeight = std::max(0, chromeHeight);
+    contentBorder = std::max(0, contentBorder);
+    const int vertical = chromeHeight + contentBorder;
+    const int horizontal = contentBorder * 2;
     int width = std::max(1, static_cast<int>(proposedRect.right - proposedRect.left));
-    int height = std::max(chromeHeight + 1,
+    int height = std::max(vertical + 1,
                           static_cast<int>(proposedRect.bottom - proposedRect.top));
     const bool heightDriven = sizingEdge == WMSZ_TOP || sizingEdge == WMSZ_BOTTOM;
     if (heightDriven) {
-        width = std::max(1, static_cast<int>(
-            std::lround(std::max(1, height - chromeHeight) * aspectRatio)));
+        width = std::max(1, horizontal + static_cast<int>(
+            std::lround(std::max(1, height - vertical) * aspectRatio)));
         proposedRect.right = proposedRect.left + width;
     } else {
-        height = chromeHeight + std::max(1, static_cast<int>(std::lround(width / aspectRatio)));
+        height = vertical + std::max(1, static_cast<int>(
+            std::lround(std::max(1, width - horizontal) / aspectRatio)));
         const bool topEdge = sizingEdge == WMSZ_TOP || sizingEdge == WMSZ_TOPLEFT ||
             sizingEdge == WMSZ_TOPRIGHT;
         if (topEdge) proposedRect.top = proposedRect.bottom - height;
@@ -291,17 +304,25 @@ bool IsSupportedWebNavigationUrl(std::wstring url) {
 }
 
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
-                            int chromeHeight, int snapThreshold) {
-    const int width = std::max(1, static_cast<int>(normalRect.right - normalRect.left));
-    const int height = std::max(1,
-        static_cast<int>(normalRect.bottom - normalRect.top) - std::max(0, chromeHeight));
-    int top = normalRect.top + std::max(0, chromeHeight);
+                            int chromeHeight, int contentBorder, int snapThreshold) {
+    chromeHeight = std::max(0, chromeHeight);
+    contentBorder = std::max(0, contentBorder);
+    // Immersion shows the page with no chrome and no draggable frame, so the
+    // window becomes exactly the normal-mode content rectangle. Trimming the
+    // border here (instead of only dropping it) keeps the page viewport the
+    // same size across the switch; otherwise the page reflows on every toggle.
+    const int width = std::max(1, static_cast<int>(normalRect.right - normalRect.left) -
+        contentBorder * 2);
+    const int height = std::max(1, static_cast<int>(normalRect.bottom - normalRect.top) -
+        chromeHeight - contentBorder);
+    const int left = normalRect.left + contentBorder;
+    int top = normalRect.top + chromeHeight;
     if (std::abs(normalRect.top - monitorRect.top) <= std::max(0, snapThreshold)) {
         // When the normal window is attached to the physical top edge, removing
         // its chrome must pull the remaining WebView up instead of leaving a gap.
         top = monitorRect.top;
     }
-    return RECT{normalRect.left, top, normalRect.left + width, top + height};
+    return RECT{left, top, left + width, top + height};
 }
 
 } // namespace xiaochuang

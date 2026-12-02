@@ -372,10 +372,17 @@ void TestWindowGeometryHelpers() {
     const RECT restored = CalculateRestoredDragRect(maximized, normal, POINT{960, 20}, work, 68);
     Check(restored.left == 460 && restored.top == 0 && restored.right == 1460 && restored.bottom == 600,
           L"最大化拖动按光标比例恢复普通窗口");
-    const SIZE wide = CalculateAspectFitWindowSize(1000, 68, 16.0 / 9.0, 1920, 1040);
+    const SIZE wide = CalculateAspectFitWindowSize(1000, 68, 0, 16.0 / 9.0, 1920, 1040);
     Check(wide.cx == 1000 && wide.cy == 631, L"16:9 视频自动计算小窗高度");
-    const SIZE constrained = CalculateAspectFitWindowSize(1900, 68, 1.0, 1920, 1040);
+    const SIZE borderedWide = CalculateAspectFitWindowSize(1000, 68, 7, 16.0 / 9.0, 1920, 1040);
+    Check(borderedWide.cx == 1000 && borderedWide.cy == 630,
+          L"计入缩放边框后 16:9 窗口高度按内容区收缩");
+    const SIZE constrained = CalculateAspectFitWindowSize(1900, 68, 0, 1.0, 1920, 1040);
     Check(constrained.cx == 972 && constrained.cy == 1040, L"视频比例适配不超出工作区");
+    const SIZE borderedConstrained =
+        CalculateAspectFitWindowSize(1900, 68, 7, 1.0, 1920, 1040);
+    Check(borderedConstrained.cx == 979 && borderedConstrained.cy == 1040,
+          L"触及工作区高度上限时按内容区反算宽度并加回边框");
     Check(!ShouldApplyVideoFullscreenFit(WindowMode::Maximized, true, true, 16.0 / 9.0),
           L"小窗全屏期间记录比例但暂不调整窗口");
     Check(ShouldApplyVideoFullscreenFit(WindowMode::Normal, true, true, 16.0 / 9.0),
@@ -388,24 +395,42 @@ void TestWindowGeometryHelpers() {
           bottomRight.right == 1920 && bottomRight.bottom == 1080,
           L"视频比例适配保持显示器右下角锚定而不抬到任务栏上方");
     const RECT widthDriven = ConstrainAspectSizingRect(
-        RECT{100, 100, 900, 900}, WMSZ_RIGHT, 68, 16.0 / 9.0);
+        RECT{100, 100, 900, 900}, WMSZ_RIGHT, 68, 0, 16.0 / 9.0);
     Check(widthDriven.left == 100 && widthDriven.right == 900 &&
           widthDriven.top == 100 && widthDriven.bottom == 618,
           L"全屏拖动左右边缘时保持视频比例");
+    const RECT borderedWidthDriven = ConstrainAspectSizingRect(
+        RECT{100, 100, 900, 900}, WMSZ_RIGHT, 68, 7, 16.0 / 9.0);
+    Check(borderedWidthDriven.bottom == 617,
+          L"全屏拖动左右边缘时缩放边框不计入视频内容区");
     const RECT heightDriven = ConstrainAspectSizingRect(
-        RECT{100, 100, 700, 600}, WMSZ_BOTTOM, 68, 16.0 / 9.0);
+        RECT{100, 100, 700, 600}, WMSZ_BOTTOM, 68, 0, 16.0 / 9.0);
     Check(heightDriven.left == 100 && heightDriven.right == 868 &&
           heightDriven.top == 100 && heightDriven.bottom == 600,
           L"全屏拖动上下边缘时保持视频比例");
+    const RECT borderedHeightDriven = ConstrainAspectSizingRect(
+        RECT{100, 100, 700, 600}, WMSZ_BOTTOM, 68, 7, 16.0 / 9.0);
+    Check(borderedHeightDriven.right == 870,
+          L"全屏拖动上下边缘时按内容区反算宽度并加回边框");
     const RECT topSnappedImmersion = CalculateImmersionRect(
-        RECT{0, 0, 1000, 668}, monitor, 68, 20);
+        RECT{0, 0, 1000, 668}, monitor, 68, 0, 20);
     Check(topSnappedImmersion.left == 0 && topSnappedImmersion.top == 0 &&
           topSnappedImmersion.right == 1000 && topSnappedImmersion.bottom == 600,
           L"顶部吸附窗口进入沉浸后内容贴紧显示器顶部");
     const RECT floatingImmersion = CalculateImmersionRect(
-        RECT{100, 100, 1100, 768}, monitor, 68, 20);
+        RECT{100, 100, 1100, 768}, monitor, 68, 0, 20);
     Check(floatingImmersion.top == 168 && floatingImmersion.bottom == 768,
           L"普通位置进入沉浸仍保持网页内容的屏幕位置");
+    const RECT borderedImmersion = CalculateImmersionRect(
+        RECT{100, 100, 1100, 768}, monitor, 68, 7, 20);
+    Check(borderedImmersion.left == 107 && borderedImmersion.top == 168 &&
+          borderedImmersion.right == 1093 && borderedImmersion.bottom == 761,
+          L"沉浸窗口取普通模式内容矩形，切换时不改变网页视口");
+    const RECT borderedTopSnapped = CalculateImmersionRect(
+        RECT{0, 0, 1000, 668}, monitor, 68, 7, 20);
+    Check(borderedTopSnapped.left == 7 && borderedTopSnapped.top == 0 &&
+          borderedTopSnapped.right == 993 && borderedTopSnapped.bottom == 593,
+          L"顶部吸附进入沉浸同样保持内容区尺寸");
 }
 
 void TestLogStore() {

@@ -68,6 +68,8 @@ public static class XcNative {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")]
+    public static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT point, uint flags);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")]
     public static extern int ReleaseDC(IntPtr h, IntPtr dc);
@@ -486,6 +488,47 @@ try {
     $results.ThemeProbe = "darkApplied=$darkApplied darkColor=0x$($darkColor.ToString('X6')) lightApplied=$lightApplied lightColor=0x$($lightColor.ToString('X6'))"
     [void][XcNative]::PostMessage($settings, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 150
+
+    # The WebView2 host is a child HWND and answers WM_NCHITTEST for every pixel
+    # it owns, so the resize border has to stay outside of its bounds; otherwise
+    # only the top edge can be dragged. Probe points inside the border on both
+    # sides and at the bottom: the frame itself must own every one of them.
+    $borderRect = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($window, [ref]$borderRect)
+    $clientWidth = [int]($borderRect.Right - $borderRect.Left)
+    $clientHeight = [int]($borderRect.Bottom - $borderRect.Top)
+    $borderOwners = @()
+    foreach ($probe in @(@(5, 50), @(5, [int]($clientHeight / 2)),
+            @(5, $clientHeight - 5), @($clientWidth - 5, 50),
+            @($clientWidth - 5, [int]($clientHeight / 2)))) {
+        $borderPoint = New-Object XcNative+POINT
+        $borderPoint.X = $probe[0]
+        $borderPoint.Y = $probe[1]
+        $borderOwners += [XcNative]::ChildWindowFromPointEx($window, $borderPoint, 3)
+    }
+    $wideBorderFree = @($borderOwners | Where-Object { $_ -ne $window }).Count -eq 0
+
+    # A narrow window switches to the compact navigation row. Those controls used
+    # to keep a 4 DIP side margin, so they owned the band pixels on their own row
+    # and the left edge could not be grabbed there.
+    [void][XcNative]::SetWindowPos($window, [IntPtr]::Zero, $borderRect.Left, $borderRect.Top,
+        400, $clientHeight, 0x0014)
+    Start-Sleep -Milliseconds 300
+    $compactOwners = @()
+    foreach ($probeY in @(50, [int]($clientHeight / 2))) {
+        $borderPoint = New-Object XcNative+POINT
+        $borderPoint.X = 5
+        $borderPoint.Y = $probeY
+        $compactOwners += [XcNative]::ChildWindowFromPointEx($window, $borderPoint, 3)
+    }
+    $compactBorderFree = @($compactOwners | Where-Object { $_ -ne $window }).Count -eq 0
+    [void][XcNative]::SetWindowPos($window, [IntPtr]::Zero, $borderRect.Left, $borderRect.Top,
+        $clientWidth, $clientHeight, 0x0014)
+    Start-Sleep -Milliseconds 250
+
+    $results.ResizeBorderHitTestsFrame = $wideBorderFree -and $compactBorderFree
+    $results.ResizeBorderProbe = ("wideFree=$wideBorderFree compactFree=$compactBorderFree " +
+        "owners=$($borderOwners -join ',') compactOwners=$($compactOwners -join ',')")
 
     [void][XcNative]::SendMessage($window, 0x111, [UIntPtr]1005, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250

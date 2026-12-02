@@ -68,6 +68,10 @@ public static class XcNative {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")]
+    public static extern int MapWindowPoints(IntPtr from, IntPtr to, ref POINT point, uint count);
+    [DllImport("user32.dll")]
     public static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT point, uint flags);
     [DllImport("user32.dll")]
     public static extern IntPtr GetDC(IntPtr h);
@@ -493,37 +497,63 @@ try {
     # it owns, so the resize border has to stay outside of its bounds; otherwise
     # only the top edge can be dragged. Probe points inside the border on both
     # sides and at the bottom: the frame itself must own every one of them.
-    $borderRect = New-Object XcNative+RECT
-    [void][XcNative]::GetWindowRect($window, [ref]$borderRect)
-    $clientWidth = [int]($borderRect.Right - $borderRect.Left)
-    $clientHeight = [int]($borderRect.Bottom - $borderRect.Top)
+    $clientRect = New-Object XcNative+RECT
+    if (-not [XcNative]::GetClientRect($window, [ref]$clientRect)) {
+        throw 'Could not read main window client rectangle.'
+    }
+    $clientWidth = [int]($clientRect.Right - $clientRect.Left)
+    $clientHeight = [int]($clientRect.Bottom - $clientRect.Top)
+    # Each probe is an explicit object rather than an array expression containing
+    # subtraction: the original @($width - 5, 50) raised op_Subtraction at runtime.
+    # Probe the bottom edge at its CENTER, independent of the left/right edges.
+    $wideProbes = @(
+        @{ X = 5; Y = 50 }
+        @{ X = 5; Y = [int]($clientHeight / 2) }
+        @{ X = [int]($clientWidth / 2); Y = [int]($clientHeight - 5) }
+        @{ X = [int]($clientWidth - 5); Y = 50 }
+        @{ X = [int]($clientWidth - 5); Y = [int]($clientHeight / 2) }
+    )
     $borderOwners = @()
-    foreach ($probe in @(@(5, 50), @(5, [int]($clientHeight / 2)),
-            @(5, $clientHeight - 5), @($clientWidth - 5, 50),
-            @($clientWidth - 5, [int]($clientHeight / 2)))) {
+    foreach ($probe in $wideProbes) {
         $borderPoint = New-Object XcNative+POINT
-        $borderPoint.X = $probe[0]
-        $borderPoint.Y = $probe[1]
+        $borderPoint.X = [int]$probe.X
+        $borderPoint.Y = [int]$probe.Y
         $borderOwners += [XcNative]::ChildWindowFromPointEx($window, $borderPoint, 3)
     }
     $wideBorderFree = @($borderOwners | Where-Object { $_ -ne $window }).Count -eq 0
 
-    # A narrow window switches to the compact navigation row. Those controls used
-    # to keep a 4 DIP side margin, so they owned the band pixels on their own row
-    # and the left edge could not be grabbed there.
+    # A 400px window activates the compact navigation row. Derive the probe
+    # height from the address EDIT control, not a fixed y that changes with DPI.
+    $borderRect = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($window, [ref]$borderRect)
     [void][XcNative]::SetWindowPos($window, [IntPtr]::Zero, $borderRect.Left, $borderRect.Top,
-        400, $clientHeight, 0x0014)
+        400, ($borderRect.Bottom - $borderRect.Top), 0x0014)
     Start-Sleep -Milliseconds 300
+    $compactClient = New-Object XcNative+RECT
+    if (-not [XcNative]::GetClientRect($window, [ref]$compactClient)) {
+        throw 'Could not read compact window client rectangle.'
+    }
+    $compactWidth = [int]($compactClient.Right - $compactClient.Left)
+    $addressEdit = [XcNative]::GetDlgItem($window, 1001)
+    $addressRect = New-Object XcNative+RECT
+    if ($addressEdit -eq [IntPtr]::Zero -or
+        -not [XcNative]::GetWindowRect($addressEdit, [ref]$addressRect)) {
+        throw 'Could not locate compact address control.'
+    }
+    $addressPoint = New-Object XcNative+POINT
+    $addressPoint.X = $addressRect.Left
+    $addressPoint.Y = [int](($addressRect.Top + $addressRect.Bottom) / 2)
+    [void][XcNative]::MapWindowPoints([IntPtr]::Zero, $window, [ref]$addressPoint, 1)
     $compactOwners = @()
-    foreach ($probeY in @(50, [int]($clientHeight / 2))) {
+    foreach ($probeX in @(5, [int]($compactWidth - 5))) {
         $borderPoint = New-Object XcNative+POINT
-        $borderPoint.X = 5
-        $borderPoint.Y = $probeY
+        $borderPoint.X = [int]$probeX
+        $borderPoint.Y = $addressPoint.Y
         $compactOwners += [XcNative]::ChildWindowFromPointEx($window, $borderPoint, 3)
     }
     $compactBorderFree = @($compactOwners | Where-Object { $_ -ne $window }).Count -eq 0
     [void][XcNative]::SetWindowPos($window, [IntPtr]::Zero, $borderRect.Left, $borderRect.Top,
-        $clientWidth, $clientHeight, 0x0014)
+        ($borderRect.Right - $borderRect.Left), ($borderRect.Bottom - $borderRect.Top), 0x0014)
     Start-Sleep -Milliseconds 250
 
     $results.ResizeBorderHitTestsFrame = $wideBorderFree -and $compactBorderFree

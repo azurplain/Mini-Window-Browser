@@ -111,6 +111,9 @@ private:
     static LRESULT CALLBACK TabSubclassProc(HWND window, UINT message, WPARAM wParam,
                                             LPARAM lParam, UINT_PTR subclassId,
                                             DWORD_PTR referenceData);
+    static LRESULT CALLBACK BorderBandSubclassProc(HWND window, UINT message, WPARAM wParam,
+                                                   LPARAM lParam, UINT_PTR subclassId,
+                                                   DWORD_PTR referenceData);
 
     bool Initialize(HINSTANCE instance, int showCommand);
     void Shutdown();
@@ -125,6 +128,7 @@ private:
     void PaintMainWindow();
     void DrawOwnerItem(const DRAWITEMSTRUCT& item);
     LRESULT HitTest(LPARAM lParam) const;
+    LRESULT ResizeHitTest(POINT clientPoint) const;
 
     void InitializeWebView();
     void ConfigureWebViewEvents();

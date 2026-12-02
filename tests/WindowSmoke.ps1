@@ -68,6 +68,8 @@ public static class XcNative {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")]
+    public static extern IntPtr ChildWindowFromPointEx(IntPtr parent, POINT point, uint flags);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")]
     public static extern int ReleaseDC(IntPtr h, IntPtr dc);
@@ -486,6 +488,19 @@ try {
     $results.ThemeProbe = "darkApplied=$darkApplied darkColor=0x$($darkColor.ToString('X6')) lightApplied=$lightApplied lightColor=0x$($lightColor.ToString('X6'))"
     [void][XcNative]::PostMessage($settings, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 150
+
+    # The WebView2 host is a child HWND and answers WM_NCHITTEST for every pixel
+    # it owns, so the resize border has to stay outside of its bounds; otherwise
+    # only the top edge can be dragged. Probe a point inside the left border that
+    # is far below the chrome: the frame itself must own it.
+    $borderRect = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($window, [ref]$borderRect)
+    $borderPoint = New-Object XcNative+POINT
+    $borderPoint.X = 2
+    $borderPoint.Y = [int](($borderRect.Bottom - $borderRect.Top) / 2)
+    $borderOwner = [XcNative]::ChildWindowFromPointEx($window, $borderPoint, 3)
+    $results.ResizeBorderHitTestsFrame = $borderOwner -eq $window
+    $results.ResizeBorderProbe = "hit=$borderOwner window=$window"
 
     [void][XcNative]::SendMessage($window, 0x111, [UIntPtr]1005, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250

@@ -52,6 +52,11 @@ constexpr UINT kCloseCurrentTabCommand = 51001;
 constexpr UINT kCloseOtherTabsCommand = 51002;
 constexpr UINT kCloseAllTabsCommand = 51003;
 constexpr UINT kRepairWebViewCommand = 51004;
+// The WebView2 host is a real child window: every pixel it covers answers
+// WM_NCHITTEST with HTCLIENT, so the frame never learns that the cursor is over
+// its own edge. This band has to stay outside of the WebView bounds (see
+// ResizeWebView) or the left, right and bottom borders cannot be dragged.
+constexpr int kResizeBorderDip = 7;
 
 std::wstring WindowText(HWND window) {
     const int length = GetWindowTextLengthW(window);
@@ -294,6 +299,12 @@ void Application::CreateMainControls() {
     const HWND controls[] = {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
         maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
     for (HWND control : controls) SetControlFont(control);
+    // These four sit against the top-right frame edge; let the resize band win
+    // over them so the corner and the top of the right border stay draggable.
+    const HWND frameAdjacent[] = {addTabButton_, minimizeButton_, maximizeButton_, closeButton_};
+    for (HWND control : frameAdjacent) {
+        SetWindowSubclass(control, BorderBandSubclassProc, 2, reinterpret_cast<DWORD_PTR>(this));
+    }
     RebuildTabControl();
 }
 
@@ -820,27 +831,35 @@ void Application::DrawOwnerItem(const DRAWITEMSTRUCT& item) {
     if (oldFont) SelectObject(item.hDC, oldFont);
 }
 
+LRESULT Application::ResizeHitTest(POINT clientPoint) const {
+    if (!mainWindow_ || windowModes_.IsImmersive() || windowModes_.IsSeamlessMaximized()) {
+        return HTCLIENT;
+    }
+    RECT client{};
+    GetClientRect(mainWindow_, &client);
+    if (client.right <= 0 || client.bottom <= 0) return HTCLIENT;
+    const int edge = Scale(kResizeBorderDip);
+    const bool left = clientPoint.x < edge;
+    const bool right = clientPoint.x >= client.right - edge;
+    const bool top = clientPoint.y < edge;
+    const bool bottom = clientPoint.y >= client.bottom - edge;
+    if (top && left) return HTTOPLEFT;
+    if (top && right) return HTTOPRIGHT;
+    if (bottom && left) return HTBOTTOMLEFT;
+    if (bottom && right) return HTBOTTOMRIGHT;
+    if (left) return HTLEFT;
+    if (right) return HTRIGHT;
+    if (top) return HTTOP;
+    if (bottom) return HTBOTTOM;
+    return HTCLIENT;
+}
+
 LRESULT Application::HitTest(LPARAM lParam) const {
     if (windowModes_.IsImmersive()) return HTTRANSPARENT;
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     ScreenToClient(mainWindow_, &point);
-    RECT client{};
-    GetClientRect(mainWindow_, &client);
-    if (!windowModes_.IsSeamlessMaximized()) {
-        const int edge = Scale(7);
-        const bool left = point.x < edge;
-        const bool right = point.x >= client.right - edge;
-        const bool top = point.y < edge;
-        const bool bottom = point.y >= client.bottom - edge;
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
-    }
+    const LRESULT resize = ResizeHitTest(point);
+    if (resize != HTCLIENT) return resize;
     if (point.y < tabRowHeight_) {
         RECT tabs{};
         RECT addButton{};
@@ -899,6 +918,13 @@ LRESULT CALLBACK Application::TabSubclassProc(HWND window, UINT message, WPARAM 
                                                UINT_PTR subclassId, DWORD_PTR referenceData) {
     auto* application = reinterpret_cast<Application*>(referenceData);
     if (!application) return DefSubclassProc(window, message, wParam, lParam);
+    if (message == WM_NCHITTEST) {
+        // The tab strip sits one pixel below the frame edge, so without this the
+        // top border would only be draggable in the narrow gaps beside the tabs.
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        MapWindowPoints(nullptr, application->mainWindow_, &point, 1);
+        if (application->ResizeHitTest(point) != HTCLIENT) return HTTRANSPARENT;
+    }
     if (message == WM_LBUTTONDOWN) {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         MapWindowPoints(window, application->mainWindow_, &point, 1);
@@ -924,6 +950,23 @@ LRESULT CALLBACK Application::TabSubclassProc(HWND window, UINT message, WPARAM 
         return 0;
     }
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, TabSubclassProc, subclassId);
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+LRESULT CALLBACK Application::BorderBandSubclassProc(HWND window, UINT message, WPARAM wParam,
+                                                     LPARAM lParam, UINT_PTR subclassId,
+                                                     DWORD_PTR referenceData) {
+    auto* application = reinterpret_cast<Application*>(referenceData);
+    if (!application) return DefSubclassProc(window, message, wParam, lParam);
+    if (message == WM_NCHITTEST) {
+        // The caption buttons reach the frame edge, so they would otherwise own
+        // the top-right corner and the top of the right border. Only the resize
+        // band is handed back; everything below it still belongs to the button.
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        MapWindowPoints(nullptr, application->mainWindow_, &point, 1);
+        if (application->ResizeHitTest(point) != HTCLIENT) return HTTRANSPARENT;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, BorderBandSubclassProc, subclassId);
     return DefSubclassProc(window, message, wParam, lParam);
 }
 
@@ -1204,6 +1247,20 @@ void Application::ResizeWebView() {
     RECT bounds{};
     GetClientRect(mainWindow_, &bounds);
     bounds.top = IsWindowVisible(tabControl_) ? chromeHeight_ : 0;
+    // The WebView2 host is a child HWND that answers WM_NCHITTEST with HTCLIENT
+    // for every pixel it owns, so the frame only receives the mouse over the
+    // pixels the WebView does not cover. Leaving the resize border to the frame
+    // is what makes the left, right and bottom edges draggable at all; an
+    // immersive or seamless-maximized window has no reachable border and must
+    // stay flush with the screen edge.
+    if (!windowModes_.IsImmersive() && !windowModes_.IsSeamlessMaximized()) {
+        const int edge = Scale(kResizeBorderDip);
+        bounds.left += edge;
+        bounds.right -= edge;
+        bounds.bottom -= edge;
+        bounds.left = std::min(bounds.left, bounds.right);
+        bounds.bottom = std::max(bounds.bottom, bounds.top);
+    }
     if (bounds.bottom < bounds.top) bounds.bottom = bounds.top;
     webViewController_->put_Bounds(bounds);
     webViewController_->NotifyParentWindowPositionChanged();

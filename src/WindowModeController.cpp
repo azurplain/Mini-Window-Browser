@@ -25,7 +25,10 @@ void WindowModeController::Initialize(HWND window, AppSettings* settings, RECT n
                                       LayoutCallback layoutCallback) {
     window_ = window;
     settings_ = settings;
-    normalRect_ = EnsureVisible(normalRect);
+    // Startup restores the saved physical-monitor position, including any
+    // deliberate overlap with the taskbar. Work-area clamping caused a jump
+    // upward after closing a window snapped to the screen bottom.
+    normalRect_ = EnsureVisible(normalRect, false);
     chromeHeight_ = chromeHeight;
     contentBorder_ = contentBorder < 0 ? 0 : contentBorder;
     chromeVisibility_ = std::move(chromeVisibility);
@@ -191,7 +194,8 @@ void WindowModeController::ApplyPresetGeometry(const RECT& normalRect, bool maxi
     if (!window_) return;
     if (webFullscreen_) LeaveWebFullscreen();
     if (IsImmersive()) SetImmersion(false);
-    normalRect_ = EnsureVisible(normalRect);
+    // Presets should retain valid screen-edge placement for the same reason.
+    normalRect_ = EnsureVisible(normalRect, false);
     visibleMode_ = maximized ? WindowMode::Maximized : WindowMode::Normal;
     ApplyVisibleMode(visibleMode_, true);
 }
@@ -452,16 +456,7 @@ RECT WindowModeController::EnsureVisible(RECT rect, bool useWorkArea) const {
     HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return rect;
-    const RECT work = useWorkArea ? info.rcWork : info.rcMonitor;
-    int width = std::clamp(static_cast<int>(rect.right - rect.left), 160,
-                           static_cast<int>(work.right - work.left));
-    int height = std::clamp(static_cast<int>(rect.bottom - rect.top), 120,
-                            static_cast<int>(work.bottom - work.top));
-    const int left = std::clamp(static_cast<int>(rect.left), static_cast<int>(work.left),
-                                static_cast<int>(work.right) - width);
-    const int top = std::clamp(static_cast<int>(rect.top), static_cast<int>(work.top),
-                               static_cast<int>(work.bottom) - height);
-    return RECT{left, top, left + width, top + height};
+    return ClampWindowRectToArea(rect, useWorkArea ? info.rcWork : info.rcMonitor);
 }
 
 } // namespace xiaochuang

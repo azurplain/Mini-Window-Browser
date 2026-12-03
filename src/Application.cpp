@@ -215,6 +215,9 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     smallIcon_ = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_SMALL), IMAGE_ICON,
                                                 24, 24, LR_DEFAULTCOLOR));
     const RECT initial = state_.session.normalRect;
+    logs_.Write("window.restore.requested",
+        "saved=" + RectLog(initial) +
+        " maximized=" + std::to_string(state_.session.maximized ? 1 : 0));
     mainWindow_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW, kMainWindowClass,
         L"小窗浏览器", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         initial.left, initial.top, initial.right - initial.left, initial.bottom - initial.top,
@@ -230,6 +233,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
         state_.session.maximized, chromeHeight_, Scale(kResizeBorderDip),
         [this](bool visible) { ShowChrome(visible); },
         [this]() { LayoutMainControls(); });
+    LogWindowState("window.restore.applied", "requested=" + RectLog(initial));
     hotkeysStarted_ = hotkeys_.Start(mainWindow_, &state_.hotkeys,
         [this](HotkeyAction action, HotkeyGesture gesture) { ExecuteMediaAction(action, gesture); });
     // Register defaults before the window is shown. InputGuard used to sample the
@@ -484,6 +488,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             const POINT cursor{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (windowModes_.RestoreMaximizedForDrag(cursor)) {
                 SetWindowTextW(maximizeButton_, L"□");
+                LogWindowState("window.mode.changed", "reason=restore_maximized_for_drag");
                 return DefWindowProcW(window, message, wParam, lParam);
             }
         }
@@ -491,8 +496,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_NCLBUTTONDBLCLK:
         if (wParam == HTCAPTION &&
             (!windowModes_.IsSeamlessMaximized() || state_.settings.maximizedTopDragEnabled)) {
-            windowModes_.ToggleMaximized();
-            SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
+            ToggleMaximizedLogged("caption_double_click");
             return 0;
         }
         break;
@@ -503,6 +507,8 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         return 0;
     }
     case WM_DPICHANGED: {
+        const UINT previousDpi = dpi_;
+        LogWindowState("window.dpi.before", "incoming=" + std::to_string(HIWORD(wParam)));
         UpdateDpi(HIWORD(wParam));
         windowModes_.SetChromeHeight(chromeHeight_);
         windowModes_.SetContentBorder(Scale(kResizeBorderDip));
@@ -514,6 +520,8 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
         for (HWND control : controls) SetControlFont(control);
         LayoutMainControls();
+        LogWindowState("window.dpi.changed",
+            "from=" + std::to_string(previousDpi) + " to=" + std::to_string(dpi_));
         return 0;
     }
     case WM_PAINT:
@@ -541,7 +549,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         if (id == Go) NavigateAddressBar();
         else if (id == AddTab) CreateNewTab(state_.settings.homeUrl, L"新标签页", true);
         else if (id == Minimize) MinimizeWindow();
-        else if (id == Maximize) { windowModes_.ToggleMaximized(); SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□"); }
+        else if (id == Maximize) ToggleMaximizedLogged("button");
         else if (id == Close) SendMessageW(window, WM_CLOSE, 0, 0);
         else if (id == Star) ToggleCurrentBookmark();
         else if (id == Bookmarks) ShowBookmarkMenu();
@@ -556,10 +564,26 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         }
         return 0;
     }
-    case WM_MOVING:
-        windowModes_.SnapMovingRect(reinterpret_cast<RECT*>(lParam),
-            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+    case WM_ENTERSIZEMOVE:
+        windowDragActive_ = true;
+        windowDragCtrlUsed_ = false;
+        windowDragSnapped_ = false;
+        GetWindowRect(window, &windowDragStartRect_);
+        LogWindowState("window.drag.begin");
+        return 0;
+    case WM_MOVING: {
+        auto* proposed = reinterpret_cast<RECT*>(lParam);
+        const RECT requested = *proposed;
+        const bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (windowDragActive_ && ctrlHeld) windowDragCtrlUsed_ = true;
+        windowModes_.SnapMovingRect(proposed, ctrlHeld);
+        if (windowDragActive_ && !SameRect(requested, *proposed)) {
+            windowDragSnapped_ = true;
+            lastSnapRequested_ = requested;
+            lastSnapResult_ = *proposed;
+        }
         return TRUE;
+    }
     case WM_SIZING:
         if (windowModes_.ConstrainWebFullscreenSizing(
                 static_cast<UINT>(wParam), reinterpret_cast<RECT*>(lParam))) {
@@ -569,6 +593,19 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_EXITSIZEMOVE:
         windowModes_.UpdateNormalRectFromWindow();
         SaveConfiguration();
+        if (windowDragActive_) {
+            LogWindowState("window.drag.end",
+                "start=" + RectLog(windowDragStartRect_) +
+                " ctrl_used=" + std::to_string(windowDragCtrlUsed_ ? 1 : 0) +
+                " snapped=" + std::to_string(windowDragSnapped_ ? 1 : 0));
+            if (windowDragSnapped_) {
+                LogWindowState("window.snap",
+                    "requested=" + RectLog(lastSnapRequested_) +
+                    " applied=" + RectLog(lastSnapResult_) +
+                    " ctrl_used=" + std::to_string(windowDragCtrlUsed_ ? 1 : 0));
+            }
+        }
+        windowDragActive_ = false;
         return 0;
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
@@ -607,8 +644,9 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             ((wParam & 0xFFF0U) == SC_RESTORE && windowModes_.IsSeamlessMaximized())) {
             if (!windowModes_.IsImmersive()) {
                 const bool wantsMaximized = (wParam & 0xFFF0U) == SC_MAXIMIZE;
-                if (wantsMaximized != windowModes_.IsSeamlessMaximized()) windowModes_.ToggleMaximized();
-                SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
+                if (wantsMaximized != windowModes_.IsSeamlessMaximized()) {
+                    ToggleMaximizedLogged("system_command");
+                }
             }
             return 0;
         }
@@ -788,6 +826,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_DESTROY:
         KillTimer(window, kInputFallbackTimerId);
         SaveConfiguration();
+        LogWindowState("window.shutdown.geometry");
         PostQuitMessage(0);
         return 0;
     default:

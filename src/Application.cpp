@@ -1109,6 +1109,7 @@ void Application::InitializeWebView() {
                             }
                             webZoom_.Configure(state_.settings);
                             ResizeWebView();
+                            LogWindowState("window.webview.bounds", "phase=controller_ready");
                             webViewController_->put_IsVisible(windowModes_.IsHidden() ? FALSE : TRUE);
                             const HRESULT scriptResult = webView_->AddScriptToExecuteOnDocumentCreated(
                                 MediaBridge::BootstrapScript(),
@@ -1891,6 +1892,9 @@ void Application::ToggleHidden() {
 
 void Application::SetHidden(bool hidden) {
     hotkeys_.CancelActiveGesture();
+    if (hidden != windowModes_.IsHidden()) {
+        LogWindowState("window.visibility.before", "target_hidden=" + std::to_string(hidden ? 1 : 0));
+    }
     if (hidden && state_.settings.autoPauseOnHide) {
         ExecuteScript(L"(()=>{const v=document.querySelector('video');if(v&&!v.paused)v.pause();})()");
     }
@@ -1900,6 +1904,7 @@ void Application::SetHidden(bool hidden) {
     }
     windowModes_.SetHidden(hidden);
     state_.windowHidden = hidden;
+    LogWindowState("window.visibility.changed", "hidden=" + std::to_string(hidden ? 1 : 0));
     if (!hidden) {
         ResizeWebView();
         if (webViewController_) {
@@ -1914,8 +1919,12 @@ void Application::SetHidden(bool hidden) {
 
 void Application::ToggleImmersion() {
     hotkeys_.CancelActiveGesture();
+    const WindowMode priorMode = windowModes_.Mode();
+    LogWindowState("window.mode.before", "action=immersion");
     const bool entering = !windowModes_.IsImmersive();
     windowModes_.ToggleImmersion();
+    LogWindowState("window.mode.changed",
+        "action=immersion from=" + std::string(ModeLog(priorMode)));
     state_.immersionActive = windowModes_.IsImmersive();
     hotkeys_.SetImmersiveWebFullscreen(
         windowModes_.IsImmersive() && windowModes_.IsWebFullscreen());
@@ -3046,6 +3055,7 @@ void Application::LogWindowState(std::string_view event, const std::string& deta
 void Application::ToggleMaximizedLogged(const char* reason) {
     const WindowMode before = windowModes_.Mode();
     const RECT prior = windowModes_.NormalRect();
+    LogWindowState("window.mode.before", "action=maximize reason=" + std::string(reason));
     windowModes_.ToggleMaximized();
     SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
     LogWindowState("window.mode.changed",
@@ -3059,10 +3069,26 @@ void Application::SaveConfiguration() {
     state_.session.normalRect = windowModes_.NormalRect();
     state_.session.maximized = windowModes_.IsSeamlessMaximized();
     state_.session.activeTab = state_.currentTabIndex;
-    config_.Save(state_, state_.session.normalRect, state_.session.maximized);
+    const bool success = config_.Save(state_, state_.session.normalRect, state_.session.maximized);
+    // Tab switches and settings edits save frequently; log only a changed
+    // window rectangle/mode or a failure, never every config write.
+    const bool changed = !lastSavedWindowRect_ ||
+        !SameRect(*lastSavedWindowRect_, state_.session.normalRect) ||
+        lastSavedMaximized_ != state_.session.maximized;
+    if (changed || !success) {
+        LogWindowState("window.geometry.saved",
+            "saved=" + RectLog(state_.session.normalRect) +
+            " maximized=" + std::to_string(state_.session.maximized ? 1 : 0) +
+            " success=" + std::to_string(success ? 1 : 0));
+        if (success) {
+            lastSavedWindowRect_ = state_.session.normalRect;
+            lastSavedMaximized_ = state_.session.maximized;
+        }
+    }
 }
 
 void Application::ApplyPreset(const Preset& preset) {
+    LogWindowState("window.preset.before");
     logs_.Write("preset.apply",
         "tabs=" + std::to_string(preset.tabs.size()) +
         " check_seconds=" + std::to_string(preset.blankPageCheckSeconds));
@@ -3093,6 +3119,9 @@ void Application::ApplyPreset(const Preset& preset) {
     webZoom_.Configure(state_.settings);
     windowModes_.ApplyPresetGeometry(preset.normalRect, preset.maximized);
     windowModes_.RefreshVisualState();
+    LogWindowState("window.preset.applied",
+        "requested=" + RectLog(preset.normalRect) +
+        " requested_maximized=" + std::to_string(preset.maximized ? 1 : 0));
     if (!preset.tabs.empty()) {
         state_.tabs = preset.tabs;
         for (TabData& tab : state_.tabs) {

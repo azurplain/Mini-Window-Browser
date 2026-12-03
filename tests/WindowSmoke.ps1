@@ -859,6 +859,21 @@ try {
     [void][XcNative]::PostMessage($window, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
     [void]$process.WaitForExit(8000)
     $results.CleanExit = $process.HasExited -and $process.ExitCode -eq 0
+    # Geometry logging is event-based and contains only numeric rectangles.
+    # Verify startup, mode switch, WebView bounds and persistence in the
+    # isolated profile before the smoke runner removes the temporary tree.
+    $logDir = Join-Path $tempRoot 'logs'
+    $logFiles = @(Get-ChildItem -LiteralPath $logDir -Filter 'XiaoChuang-*.log' -File -ErrorAction SilentlyContinue)
+    $windowLog = if ($logFiles.Count -gt 0) {
+        (Get-Content -LiteralPath $logFiles[0].FullName -Raw)
+    } else { '' }
+    $results.WindowGeometryDiagnosticsRecorded =
+        $windowLog.Contains('window.restore.requested') -and
+        $windowLog.Contains('window.restore.applied') -and
+        $windowLog.Contains('window.webview.bounds') -and
+        $windowLog.Contains('window.mode.changed') -and
+        $windowLog.Contains('window.geometry.saved') -and
+        $windowLog.Contains('window.shutdown.geometry')
 } finally {
     if ($externalWindow -ne [IntPtr]::Zero) {
         [void][XcNative]::DestroyWindow($externalWindow)

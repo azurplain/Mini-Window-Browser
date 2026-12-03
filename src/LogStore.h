@@ -48,7 +48,6 @@ public:
             SYSTEMTIME utc{};
             GetSystemTime(&utc);
             char stamp[64]{};
-            char date[24]{};
             sprintf_s(stamp, sizeof(stamp), "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",
                       utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute,
                       utc.wSecond, utc.wMilliseconds);
@@ -64,7 +63,9 @@ public:
             std::error_code error;
             const auto size = std::filesystem::file_size(path, error);
             // Protect users against runaway logs if a bug repeats an event.
-            if (!error && size >= 8 * 1024 * 1024) return;
+            // Geometry diagnostics are event-based, but allow extra headroom
+            // before stopping writes while keeping a strict per-day file cap.
+            if (!error && size >= 16 * 1024 * 1024) return;
             std::ofstream file(path, std::ios::binary | std::ios::app);
             if (!file) return;
             file << stamp << " pid=" << GetCurrentProcessId()

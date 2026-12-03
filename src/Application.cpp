@@ -1417,10 +1417,12 @@ void Application::HandleWebFullscreenChanged() {
         if (!fullscreen) {
             windowModes_.LeaveWebFullscreen();
             hotkeys_.SetImmersiveWebFullscreen(false);
+            LogWindowState("window.fullscreen.exit");
             return;
         }
 
         windowModes_.EnterWebFullscreen();
+        LogWindowState("window.fullscreen.enter");
         hotkeys_.SetImmersiveWebFullscreen(windowModes_.IsImmersive());
         if (!state_.settings.autoFitVideoFullscreen) return;
         static constexpr wchar_t script[] = LR"JS((()=>{
@@ -1438,6 +1440,8 @@ return width>0&&height>0?width/height:0})())JS";
                     const double aspectRatio = wcstod(value, &end);
                     if (end != value && std::isfinite(aspectRatio)) {
                         windowModes_.FitWebFullscreenAspect(aspectRatio);
+                        LogWindowState("window.fullscreen.fit",
+                            "aspect=" + std::to_string(aspectRatio));
                     }
                     return S_OK;
                 }).Get());

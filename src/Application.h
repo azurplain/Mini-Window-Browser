@@ -16,6 +16,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace xiaochuang {
@@ -208,6 +209,9 @@ private:
     void ResetToDefaults();
     LRESULT HandlePresetMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
+    // Event-based, privacy-preserving geometry diagnostics. No URLs or text.
+    void LogWindowState(std::string_view event, const std::string& details = {});
+    void ToggleMaximizedLogged(const char* reason);
     void SaveConfiguration();
     void ApplyPreset(const Preset& preset);
     Preset CapturePreset(const std::wstring& name) const;
@@ -217,6 +221,14 @@ private:
     void CenterOwnedWindow(HWND window, int width, int height) const;
     void ShowError(const wchar_t* title, const wchar_t* message, HRESULT result = S_OK) const;
 
+    std::optional<RECT> lastSavedWindowRect_;
+    bool lastSavedMaximized_ = false;
+    bool windowDragActive_ = false;
+    bool windowDragCtrlUsed_ = false;
+    bool windowDragSnapped_ = false;
+    RECT windowDragStartRect_{};
+    RECT lastSnapRequested_{};
+    RECT lastSnapResult_{};
     HINSTANCE instance_ = nullptr;
     HWND mainWindow_ = nullptr;
     HWND addressEdit_ = nullptr;

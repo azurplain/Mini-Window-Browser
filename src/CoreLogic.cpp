@@ -315,13 +315,40 @@ RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
         contentBorder * 2);
     const int height = std::max(1, static_cast<int>(normalRect.bottom - normalRect.top) -
         chromeHeight - contentBorder);
-    const int left = normalRect.left + contentBorder;
+    int left = normalRect.left + contentBorder;
     int top = normalRect.top + chromeHeight;
-    if (std::abs(normalRect.top - monitorRect.top) <= std::max(0, snapThreshold)) {
-        // When the normal window is attached to the physical top edge, removing
-        // its chrome must pull the remaining WebView up instead of leaving a gap.
-        top = monitorRect.top;
+    // Keep the page viewport the same size, but preserve the edge to which the
+    // normal window was snapped. Otherwise converting a frame into the content
+    // rectangle visibly exposes the desktop along the physical monitor edge.
+    // Use rcMonitor rather than rcWork: users may intentionally overlay taskbar.
+    const int tolerance = std::max(0, snapThreshold);
+    const int leftGap = std::abs(normalRect.left - monitorRect.left);
+    const int rightGap = std::abs(normalRect.right - monitorRect.right);
+    if (std::min(leftGap, rightGap) <= tolerance) {
+        left = leftGap <= rightGap ? monitorRect.left : monitorRect.right - width;
     }
+    const int topGap = std::abs(normalRect.top - monitorRect.top);
+    const int bottomGap = std::abs(normalRect.bottom - monitorRect.bottom);
+    if (std::min(topGap, bottomGap) <= tolerance) {
+        top = topGap <= bottomGap ? monitorRect.top : monitorRect.bottom - height;
+    }
+    return RECT{left, top, left + width, top + height};
+}
+
+RECT ClampWindowRectToArea(RECT rect, const RECT& area) {
+    // A saved rectangle fully inside the monitor remains unchanged even when it
+    // overlaps an auto-hidden or visible taskbar; only truly out-of-screen
+    // geometry is brought back. Handle unusually small display areas safely.
+    const int areaWidth = std::max(1, static_cast<int>(area.right - area.left));
+    const int areaHeight = std::max(1, static_cast<int>(area.bottom - area.top));
+    const int width = std::clamp(static_cast<int>(rect.right - rect.left),
+                                 std::min(160, areaWidth), areaWidth);
+    const int height = std::clamp(static_cast<int>(rect.bottom - rect.top),
+                                  std::min(120, areaHeight), areaHeight);
+    const int left = std::clamp(static_cast<int>(rect.left), static_cast<int>(area.left),
+                                 static_cast<int>(area.right) - width);
+    const int top = std::clamp(static_cast<int>(rect.top), static_cast<int>(area.top),
+                                static_cast<int>(area.bottom) - height);
     return RECT{left, top, left + width, top + height};
 }
 

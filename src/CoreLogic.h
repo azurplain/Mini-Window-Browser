@@ -102,5 +102,8 @@ RECT ConstrainAspectSizingRect(RECT proposedRect, UINT sizingEdge, int chromeHei
 // normal-mode content rectangle: the viewport is not resized on the switch.
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
                             int chromeHeight, int contentBorder, int snapThreshold);
+// Keep saved geometry within the physical monitor (not the taskbar work area).
+// Also used by the native window controller for restoring startup coordinates.
+RECT ClampWindowRectToArea(RECT rect, const RECT& area);
 
 } // namespace xiaochuang

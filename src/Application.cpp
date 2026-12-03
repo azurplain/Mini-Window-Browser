@@ -58,6 +58,29 @@ constexpr UINT kRepairWebViewCommand = 51004;
 // ResizeWebView) or the left, right and bottom borders cannot be dragged.
 constexpr int kResizeBorderDip = 7;
 
+// Geometry metadata only: physical coordinates and sizes, never page content.
+std::string RectLog(const RECT& rect) {
+    return "(" + std::to_string(rect.left) + "," + std::to_string(rect.top) +
+        "," + std::to_string(rect.right - rect.left) +
+        "," + std::to_string(rect.bottom - rect.top) + ")";
+}
+
+bool SameRect(const RECT& a, const RECT& b) {
+    return a.left == b.left && a.top == b.top &&
+        a.right == b.right && a.bottom == b.bottom;
+}
+
+const char* ModeLog(WindowMode mode) {
+    switch (mode) {
+    case WindowMode::Normal: return "normal";
+    case WindowMode::Maximized: return "maximized";
+    case WindowMode::ImmersionHole: return "immersion_hole";
+    case WindowMode::ImmersionAutoHide: return "immersion_autohide";
+    case WindowMode::Hidden: return "hidden";
+    }
+    return "unknown";
+}
+
 std::wstring WindowText(HWND window) {
     const int length = GetWindowTextLengthW(window);
     std::vector<wchar_t> buffer(static_cast<size_t>(std::max(length, 0)) + 1U, L'\0');
@@ -2954,6 +2977,41 @@ LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wPara
     default: break;
     }
     return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void Application::LogWindowState(std::string_view event, const std::string& details) {
+    if (!mainWindow_ || !IsWindow(mainWindow_)) return;
+    RECT actual{};
+    if (!GetWindowRect(mainWindow_, &actual)) return;
+    std::string fields = "mode=" + std::string(ModeLog(windowModes_.Mode())) +
+        " window=" + RectLog(actual) +
+        " normal=" + RectLog(windowModes_.NormalRect()) +
+        " dpi=" + std::to_string(dpi_) +
+        " border=" + std::to_string(windowModes_.IsImmersive() ? 0 : windowModes_.ContentBorder());
+    MONITORINFO info{sizeof(info)};
+    const HMONITOR monitor = MonitorFromWindow(mainWindow_, MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(monitor, &info)) {
+        fields += " monitor=" + RectLog(info.rcMonitor) +
+            " work=" + RectLog(info.rcWork);
+    }
+    if (webViewController_) {
+        RECT bounds{};
+        if (SUCCEEDED(webViewController_->get_Bounds(&bounds))) {
+            fields += " webview_client=" + RectLog(bounds);
+        }
+    }
+    if (!details.empty()) fields += " " + details;
+    logs_.Write(event, fields);
+}
+
+void Application::ToggleMaximizedLogged(const char* reason) {
+    const WindowMode before = windowModes_.Mode();
+    const RECT prior = windowModes_.NormalRect();
+    windowModes_.ToggleMaximized();
+    SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
+    LogWindowState("window.mode.changed",
+        "reason=" + std::string(reason) + " from=" + ModeLog(before) +
+        " previous_normal=" + RectLog(prior));
 }
 
 void Application::SaveConfiguration() {

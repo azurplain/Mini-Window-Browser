@@ -428,9 +428,56 @@ void TestWindowGeometryHelpers() {
           L"沉浸窗口取普通模式内容矩形，切换时不改变网页视口");
     const RECT borderedTopSnapped = CalculateImmersionRect(
         RECT{0, 0, 1000, 668}, monitor, 68, 7, 20);
-    Check(borderedTopSnapped.left == 7 && borderedTopSnapped.top == 0 &&
-          borderedTopSnapped.right == 993 && borderedTopSnapped.bottom == 593,
-          L"顶部吸附进入沉浸同样保持内容区尺寸");
+    Check(borderedTopSnapped.left == 0 && borderedTopSnapped.top == 0 &&
+          borderedTopSnapped.right == 986 && borderedTopSnapped.bottom == 593,
+          L"顶部和左侧同时吸附时沉浸内容贴紧两个物理屏幕边缘");
+    const RECT leftSnappedImmersion = CalculateImmersionRect(
+        RECT{0, 200, 1000, 868}, monitor, 68, 7, 20);
+    Check(leftSnappedImmersion.left == 0 && leftSnappedImmersion.right == 986 &&
+          leftSnappedImmersion.top == 268 && leftSnappedImmersion.bottom == 861,
+          L"左边吸附进入沉浸不暴露桌面，网页视口大小不变");
+    const RECT rightSnappedImmersion = CalculateImmersionRect(
+        RECT{920, 200, 1920, 868}, monitor, 68, 7, 20);
+    Check(rightSnappedImmersion.left == 934 && rightSnappedImmersion.right == 1920 &&
+          rightSnappedImmersion.top == 268 && rightSnappedImmersion.bottom == 861,
+          L"右边吸附进入沉浸不暴露桌面，网页视口大小不变");
+    const RECT bottomSnappedImmersion = CalculateImmersionRect(
+        RECT{100, 412, 1100, 1080}, monitor, 68, 7, 20);
+    Check(bottomSnappedImmersion.left == 107 && bottomSnappedImmersion.right == 1093 &&
+          bottomSnappedImmersion.top == 487 && bottomSnappedImmersion.bottom == 1080,
+          L"底边吸附进入沉浸保持物理屏幕底部贴边");
+    const RECT bottomLeftImmersion = CalculateImmersionRect(
+        RECT{0, 412, 1000, 1080}, monitor, 68, 7, 20);
+    Check(bottomLeftImmersion.left == 0 && bottomLeftImmersion.right == 986 &&
+          bottomLeftImmersion.top == 487 && bottomLeftImmersion.bottom == 1080,
+          L"左下角同时吸附进入沉浸保持两个边缘贴合");
+    const RECT negativeMonitor{-1920, 0, 0, 1080};
+    const RECT negativeMonitorImmersion = CalculateImmersionRect(
+        RECT{-1000, 412, 0, 1080}, negativeMonitor, 68, 7, 20);
+    Check(negativeMonitorImmersion.left == -986 && negativeMonitorImmersion.right == 0 &&
+          negativeMonitorImmersion.top == 487 && negativeMonitorImmersion.bottom == 1080,
+          L"负 X 坐标副屏右下角吸附不错误移动到主屏");
+
+    // Restore saved normal-mode geometry against rcMonitor, never rcWork.
+    // Regresses closing while immersed over the taskbar and restarting.
+    const RECT savedAtTaskbar{120, 480, 920, 1080};
+    const RECT physicalRestored = ClampWindowRectToArea(savedAtTaskbar, monitor);
+    Check(physicalRestored.left == 120 && physicalRestored.top == 480 &&
+          physicalRestored.right == 920 && physicalRestored.bottom == 1080,
+          L"启动恢复时保留用户原本贴到物理屏幕底部的位置");
+    const RECT workRestored = ClampWindowRectToArea(savedAtTaskbar, taskbarWork);
+    Check(workRestored.top == 440 && workRestored.bottom == 1040,
+          L"工作区钳制确实会把底边窗口上抬四十像素：防止再次用于启动恢复");
+    const RECT rescued = ClampWindowRectToArea(
+        RECT{2100, 950, 2900, 1550}, monitor);
+    Check(rescued.left == 1120 && rescued.top == 480 &&
+          rescued.right == 1920 && rescued.bottom == 1080,
+          L"分辨率或显示器变化时仍能将屏幕外窗口拉回物理屏幕内");
+    const RECT negativeRestored = ClampWindowRectToArea(
+        RECT{-1900, 480, -1100, 1080}, negativeMonitor);
+    Check(negativeRestored.left == -1900 && negativeRestored.top == 480 &&
+          negativeRestored.right == -1100 && negativeRestored.bottom == 1080,
+          L"保留负 X 副屏上合法的窗口位置");
 }
 
 void TestLogStore() {

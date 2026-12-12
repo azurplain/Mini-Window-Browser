@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace xiaochuang {
 
@@ -66,6 +67,7 @@ private:
         SettingsLogRetention = 2025,
         SettingsHotkeyBase = 2100,
         SettingsHotkeyEnabledBase = 2200,
+        SettingsNavigationBase = 2300,
 
         BookmarkList = 3001,
         BookmarkTitle = 3002,
@@ -184,6 +186,8 @@ private:
 
     void ShowSettingsWindow();
     void CreateSettingsControls(HWND window);
+    void LayoutSettingsContent(HWND window, int requestedScroll);
+    void PaintSettingsWindow(HWND window);
     void ReadSettingsControls();
     void RefreshSettingsControls();
     void RefreshOpacityControls();
@@ -338,6 +342,23 @@ private:
     ULONGLONG lastContentRecoveryTick_ = 0;
     UINT64 waitingNavigationId_ = 0;
     ULONGLONG contentWaitStartedAt_ = 0;
+    // Native child controls retain their IDs, messages and check states. Only
+    // their positions and the surrounding card/navigation surfaces change.
+    struct SettingsPlacement {
+        HWND control = nullptr;
+        RECT logicalRect{};
+    };
+    struct SettingsSection {
+        std::wstring title;
+        int top = 0;
+        int bottom = 0;
+        HWND navigation = nullptr;
+    };
+    std::vector<SettingsPlacement> settingsPlacements_;
+    std::vector<SettingsSection> settingsSections_;
+    int settingsContentHeight_ = 0;
+    int settingsSidebarWidth_ = 0;
+    size_t settingsActiveSection_ = 0;
     int settingsScrollPosition_ = 0;
 
     struct BookmarkControls {

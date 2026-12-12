@@ -9,18 +9,23 @@
 
 namespace xiaochuang {
 
+// Shared Fluent-inspired design tokens for all native windows. Keep opaque
+// surfaces: the main window's layered/region semantics belong to its controller.
 struct ThemePalette {
-    COLORREF window = RGB(245, 246, 250);
-    COLORREF chrome = RGB(237, 239, 246);
+    COLORREF window = RGB(243, 243, 243);
+    COLORREF chrome = RGB(235, 239, 244);
     COLORREF surface = RGB(255, 255, 255);
-    COLORREF surfaceHover = RGB(228, 232, 245);
-    COLORREF surfacePressed = RGB(210, 216, 237);
-    COLORREF text = RGB(31, 35, 48);
-    COLORREF secondaryText = RGB(92, 99, 122);
-    COLORREF border = RGB(211, 215, 228);
-    COLORREF accent = RGB(78, 87, 225);
-    COLORREF accentHover = RGB(94, 102, 235);
-    COLORREF danger = RGB(196, 43, 58);
+    COLORREF surfaceHover = RGB(230, 235, 241);
+    COLORREF surfacePressed = RGB(216, 225, 235);
+    COLORREF text = RGB(28, 30, 34);
+    COLORREF secondaryText = RGB(91, 97, 105);
+    COLORREF border = RGB(214, 218, 224);
+    COLORREF accent = RGB(0, 103, 192);
+    COLORREF accentHover = RGB(0, 90, 158);
+    COLORREF accentText = RGB(255, 255, 255);
+    COLORREF accentTint = RGB(221, 235, 249);
+    COLORREF danger = RGB(196, 43, 28);
+
 };
 
 class ThemeManager {
@@ -38,7 +43,12 @@ public:
     void ApplyWindowTheme(HWND window) const;
     void DrawOwnerButton(const DRAWITEMSTRUCT& item, const std::wstring& text,
                          bool accent = false, bool danger = false,
-                         COLORREF background = CLR_INVALID) const;
+                         COLORREF background = CLR_INVALID,
+                         bool subtle = false, bool active = false,
+                         const wchar_t* glyph = nullptr, bool leadingGlyph = false) const;
+    void DrawCard(HDC dc, const RECT& rect, COLORREF background, UINT dpi) const;
+    void DrawSettingsSwitch(HDC dc, const RECT& rect, const std::wstring& text,
+                            bool checked, bool enabled, bool focused, UINT dpi) const;
     void DrawTab(const DRAWITEMSTRUCT& item, const std::wstring& title, bool selected) const;
     void FillBackground(HDC dc, const RECT& rect, COLORREF color) const;
     HBRUSH WindowBrush() const noexcept { return windowBrush_; }

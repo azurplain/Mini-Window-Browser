@@ -11,6 +11,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Microsoft.UI.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
@@ -65,7 +66,9 @@ struct Island {
     }
     void Bounds(const RECT& r) {
         if (source) source.SiteBridge().MoveAndResize({
-            r.left, r.top, std::max(1L, r.right - r.left), std::max(1L, r.bottom - r.top)});
+            static_cast<int32_t>(r.left), static_cast<int32_t>(r.top),
+            static_cast<int32_t>(std::max(1L, r.right - r.left)),
+            static_cast<int32_t>(std::max(1L, r.bottom - r.top))});
     }
     void Show(bool show) {
         if (!source) return;
@@ -614,7 +617,7 @@ bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool
         SyncDialog(parent);
         return true;
     } catch (...) {
-        dialog->island.Close();
+        if (dialog) dialog->island.Close(); else CloseDialog(parent);
         return false;
     }
 }

@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - feature/v1.5-winui3
+      - codex/v1.5-stability-20261212
   workflow_dispatch:
 
 permissions:

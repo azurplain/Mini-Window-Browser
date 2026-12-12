@@ -190,19 +190,6 @@ int Application::Run(HINSTANCE instance, int showCommand) {
             (message.hwnd == settingsWindow_ || IsChild(settingsWindow_, message.hwnd))) {
             if (HandleHotkeyCaptureKey(static_cast<UINT>(message.wParam))) continue;
         }
-        if (modernSettings_ && settingsWindow_ && message.message == WM_MOUSEWHEEL) {
-            const POINT mouse{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
-            const bool settingsTarget =
-                GetAncestor(WindowFromPoint(mouse), GA_ROOT) == settingsWindow_;
-            const bool handled = settingsTarget &&
-                modernUi_.ScrollDialogWheel(settingsWindow_, GET_WHEEL_DELTA_WPARAM(message.wParam), mouse);
-#ifdef XIAOCHUANG_SMOKE_TEST
-            logs_.Write("ui.smoke.settings_wheel",
-                "delta=" + std::to_string(GET_WHEEL_DELTA_WPARAM(message.wParam)) +
-                " target=" + std::to_string(settingsTarget) + " handled=" + std::to_string(handled));
-#endif
-            if (handled) continue;
-        }
         if (modernUi_.PreTranslate(message)) continue;
         const auto dispatchDialog = [&message](HWND dialog) {
             return dialog && IsWindowVisible(dialog) &&
@@ -2729,10 +2716,6 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         CreateSettingsControls(window);
         theme_.ApplyWindowTheme(window);
         modernSettings_ = AttachModernSettings(window);
-        if (modernSettings_) {
-            ShowScrollBar(window, SB_VERT, FALSE);
-            modernUi_.ResizeDialog(window);
-        }
         return 0;
     case WM_SIZE:
         if (modernSettings_) modernUi_.ResizeDialog(window);
@@ -2809,7 +2792,6 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         break;
     case WM_VSCROLL: {
-        if (modernSettings_) break;
         SCROLLINFO info{sizeof(info), SIF_ALL};
         GetScrollInfo(window, SB_VERT, &info);
         int next = info.nPos;
@@ -2833,7 +2815,6 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         return 0;
     }
     case WM_MOUSEWHEEL:
-        if (modernSettings_) break;
         SendMessageW(window, WM_VSCROLL,
             MAKEWPARAM(GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? SB_LINEUP : SB_LINEDOWN, 0), 0);
         return 0;

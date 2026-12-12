@@ -172,8 +172,6 @@ struct Binding {
 struct Dialog {
     HWND parent = nullptr;
     Island island;
-    c::ScrollViewer scroll{nullptr};
-    bool sidebar = false;
     std::vector<Binding> fields;
     bool syncing = false;
     bool showOpacity = true;
@@ -611,7 +609,6 @@ bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool
     if (impl_->dialogs.contains(parent)) return true;
     auto dialog=std::make_unique<Dialog>();
     dialog->parent=parent;
-    dialog->sidebar=sidebar;
     dialog->syncing=true;
     try {
         auto background=Surface(false);
@@ -622,9 +619,7 @@ bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool
 #ifdef XIAOCHUANG_SMOKE_TEST
         x::Automation::AutomationProperties::SetAutomationId(scroll, L"Settings.ScrollSurface");
 #endif
-        scroll.VerticalScrollMode(c::ScrollMode::Enabled);
         scroll.VerticalScrollBarVisibility(c::ScrollBarVisibility::Auto);
-        dialog->scroll = scroll;
         scroll.HorizontalScrollMode(c::ScrollMode::Disabled);
         scroll.HorizontalScrollBarVisibility(c::ScrollBarVisibility::Disabled);
         std::vector<x::FrameworkElement> pages;
@@ -684,31 +679,6 @@ void WinUiHost::ResizeDialog(HWND parent) {
     if(found==impl_->dialogs.end()) return;
     RECT rect{}; GetClientRect(parent,&rect);
     found->second->island.Bounds(rect);
-}
-bool WinUiHost::ScrollDialogWheel(HWND parent, int delta, POINT screenPoint) {
-    const auto found = impl_->dialogs.find(parent);
-    if (found == impl_->dialogs.end() || !IsWindowVisible(parent) || delta == 0) return false;
-    const auto& dialog = *found->second;
-    if (!dialog.scroll || dialog.scroll.ScrollableHeight() <= 0) return false;
-    RECT content{};
-    GetClientRect(parent, &content);
-    if (dialog.sidebar) content.left += MulDiv(180, GetDpiForWindow(parent), 96);
-    if (!ScreenToClient(parent, &screenPoint) || !PtInRect(&content, screenPoint)) return false;
-    for (const auto& binding : dialog.fields) {
-        if (const auto choice = binding.element.try_as<c::ComboBox>(); choice && choice.IsDropDownOpen())
-            return false; // Leave the open dropdown in control of its wheel input.
-    }
-
-    UINT lines = 3;
-    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-    if (lines == 0) return true;
-    const double step = lines == WHEEL_PAGESCROLL ? dialog.scroll.ViewportHeight() : lines * 16.0;
-    const double target = std::clamp(dialog.scroll.VerticalOffset() -
-        static_cast<double>(delta) * step / WHEEL_DELTA, 0.0, dialog.scroll.ScrollableHeight());
-    // Win32 delivers some wheel messages to the host HWND rather than the
-    // island. Scroll the XAML viewport, never the invisible native adapters.
-    dialog.scroll.ChangeView(nullptr, target, nullptr, true);
-    return true;
 }
 void WinUiHost::SyncDialog(HWND parent,bool showOpacity) {
     auto found=impl_->dialogs.find(parent);

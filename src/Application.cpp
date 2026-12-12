@@ -849,7 +849,11 @@ void Application::PaintMainWindow() {
         RECT addressRect{};
         GetWindowRect(addressEdit_, &addressRect);
         MapWindowPoints(nullptr, mainWindow_, reinterpret_cast<POINT*>(&addressRect), 2);
-        InflateRect(&addressRect, Scale(10), Scale(4));
+        InflateRect(&addressRect, Scale(8), Scale(4));
+        // Keep the visual address surface inside the same reserved frame
+        // band as the native controls, including the compact layout.
+        addressRect.left = std::max(addressRect.left, static_cast<LONG>(windowModes_.ContentBorder()));
+        addressRect.right = std::min(addressRect.right, client.right - windowModes_.ContentBorder());
         HPEN addressPen = CreatePen(PS_SOLID, 1, theme_.Palette().border);
         HGDIOBJ addressOldPen = SelectObject(dc, addressPen);
         HGDIOBJ oldBrush = SelectObject(dc, theme_.SurfaceBrush());
@@ -892,8 +896,34 @@ void Application::DrawOwnerItem(const DRAWITEMSTRUCT& item) {
     GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
     const bool topChromeButton = GetParent(item.hwndItem) == mainWindow_ &&
         (item.CtlID == AddTab || item.CtlID == Minimize || item.CtlID == Maximize || item.CtlID == Close);
-    theme_.DrawOwnerButton(item, text, item.CtlID == Go, item.CtlID == Close,
-                           topChromeButton ? theme_.Palette().chrome : theme_.Palette().window);
+    const bool mainButton = GetParent(item.hwndItem) == mainWindow_;
+    const bool settingsButton = GetParent(item.hwndItem) == settingsWindow_;
+    const bool sectionNav = item.CtlID >= SettingsNavigationBase &&
+        item.CtlID < SettingsNavigationBase + settingsSections_.size() && settingsButton;
+    const wchar_t* glyph = nullptr;
+    if (mainButton) {
+        switch (item.CtlID) {
+        case Go: glyph = L"\uE72A"; break;
+        case AddTab: glyph = L"\uE710"; break;
+        case Minimize: glyph = L"\uE921"; break;
+        case Maximize: glyph = windowModes_.IsSeamlessMaximized() ? L"\uE923" : L"\uE922"; break;
+        case Close: glyph = L"\uE8BB"; break;
+        case Star: glyph = text[0] == L'★' ? L"\uE735" : L"\uE734"; break;
+        default: break;
+        }
+    }
+    if (sectionNav) {
+        const wchar_t* const glyphs[] = {L"\uE80F", L"\uE774", L"\uE737",
+            L"\uE765", L"\uE790", L"\uE9F9", L"\uE946"};
+        const size_t index = item.CtlID - SettingsNavigationBase;
+        if (index < std::size(glyphs)) glyph = glyphs[index];
+    }
+    const bool subtle = mainButton || sectionNav;
+    const bool active = sectionNav && item.CtlID - SettingsNavigationBase == settingsActiveSection_;
+    const COLORREF background = topChromeButton || sectionNav ? theme_.Palette().chrome :
+        settingsButton ? theme_.Palette().surface : theme_.Palette().window;
+    theme_.DrawOwnerButton(item, text, false, item.CtlID == Close,
+                           background, subtle, active, glyph, sectionNav);
     if (oldFont) SelectObject(item.hDC, oldFont);
 }
 
@@ -2105,10 +2135,11 @@ void Application::ShowSettingsWindow() {
     if (windowModes_.IsHidden()) SetHidden(false);
     if (!settingsWindow_) {
         settingsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kSettingsWindowClass,
-            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
-            CW_USEDEFAULT, CW_USEDEFAULT, Scale(720), Scale(700), mainWindow_, nullptr, instance_, this);
+            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, Scale(930), Scale(700), mainWindow_, nullptr, instance_, this);
         if (!settingsWindow_) return;
-        CenterOwnedWindow(settingsWindow_, Scale(720), Scale(700));
+        CenterOwnedWindow(settingsWindow_, Scale(930), Scale(700));
+        LayoutSettingsContent(settingsWindow_, 0);
     }
     RefreshSettingsControls();
     ShowWindow(settingsWindow_, SW_SHOWNORMAL);
@@ -2122,8 +2153,15 @@ void Application::CreateSettingsControls(HWND window) {
     const int fieldX = left + labelWidth;
     const int fieldWidth = Scale(490);
     const int row = Scale(38);
-    int y = Scale(18);
+    int y = Scale(24);
+    settingsPlacements_.clear();
+    settingsSections_.clear();
     auto heading = [&](const wchar_t* text) {
+        if (!settingsSections_.empty()) {
+            settingsSections_.back().bottom = y - Scale(8);
+            y += Scale(8);
+        }
+        settingsSections_.push_back({text, y - Scale(8), 0, nullptr});
         HWND label = CreateLabel(window, text);
         MoveWindow(label, left, y, Scale(640), Scale(28), FALSE);
         SetControlFont(label, titleFont_);
@@ -2166,7 +2204,8 @@ void Application::CreateSettingsControls(HWND window) {
     settingsControls_.tray = checkbox(L"最小化时隐藏到系统托盘", SettingsTray, y);
     y += Scale(30);
     settingsControls_.autoPause = checkbox(L"隐藏窗口时自动暂停视频", SettingsAutoPause, y);
-    y += Scale(30);
+    y += Scale(42);
+    heading(L"网页与视频");
     settingsControls_.fixedZoom = checkbox(L"固定网页缩放比例", SettingsFixedZoom, y);
     y += Scale(30);
     label(L"网页缩放（%）", y);
@@ -2203,7 +2242,7 @@ void Application::CreateSettingsControls(HWND window) {
         SettingsMaximizedTopDrag, y);
     y += Scale(42);
 
-    heading(L"沉浸");
+    heading(L"窗口与沉浸");
     label(L"挖孔半径（像素）", y);
     settingsControls_.radius = edit(SettingsRadius, y, Scale(130));
     y += row;
@@ -2247,7 +2286,10 @@ void Application::CreateSettingsControls(HWND window) {
     settingsControls_.backgroundMedia = checkbox(L"窗口隐藏时仍允许全部媒体热键", SettingsBackgroundMedia, y);
     y += Scale(44);
 
-    heading(L"快捷键（点击后按下新按键，可组合 Ctrl / Alt / Shift）");
+    heading(L"快捷键");
+    HWND captureNote = CreateLabel(window, L"点击快捷键后按下新按键，可组合 Ctrl / Alt / Shift。");
+    MoveWindow(captureNote, left, y, Scale(650), Scale(26), FALSE);
+    y += Scale(32);
     const auto defaults = DefaultHotkeys();
     for (size_t index = 0; index < kHotkeyCount; ++index) {
         label(defaults[index].displayName.c_str(), y);
@@ -2264,7 +2306,7 @@ void Application::CreateSettingsControls(HWND window) {
     }
     y += Scale(12);
 
-    heading(L"性能与外观");
+    heading(L"外观与性能");
     label(L"长按快进倍速", y);
     settingsControls_.holdRate = combo(SettingsHoldRate, y, Scale(150));
     for (int rate = 2; rate <= 5; ++rate) {
@@ -2283,7 +2325,7 @@ void Application::CreateSettingsControls(HWND window) {
     SendMessageW(settingsControls_.theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色"));
     SendMessageW(settingsControls_.theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色"));
     y += Scale(40);
-    heading(L"日志");
+    heading(L"日志与诊断");
     settingsControls_.logAutoClean = checkbox(
         L"自动清理旧日志", SettingsLogAutoClean, y);
     y += row;
@@ -2301,22 +2343,127 @@ void Application::CreateSettingsControls(HWND window) {
     y += Scale(34);
     settingsControls_.diagnostics = CreateThemedButton(window, L"打开日志文件夹", SettingsDiagnostics);
     MoveWindow(settingsControls_.diagnostics, fieldX, y, Scale(190), Scale(32), FALSE);
-    settingsControls_.about = CreateThemedButton(window, L"关于 v1.4", SettingsAbout);
-    MoveWindow(settingsControls_.about, fieldX + Scale(202), y, Scale(130), Scale(32), FALSE);
+    y += Scale(48);
+    heading(L"关于");
+    settingsControls_.about = CreateThemedButton(window, L"关于小窗", SettingsAbout);
+    MoveWindow(settingsControls_.about, left, y, Scale(140), Scale(32), FALSE);
     settingsControls_.repository = CreateThemedButton(window, L"GitHub 项目主页", SettingsRepository);
-    MoveWindow(settingsControls_.repository, fieldX + Scale(344), y, Scale(160), Scale(32), FALSE);
+    MoveWindow(settingsControls_.repository, left + Scale(152), y, Scale(190), Scale(32), FALSE);
     HWND restartNote = CreateLabel(window, L"渲染模式变更将在下次启动时生效。独占全屏游戏可能绕过 DWM，普通窗口无法覆盖。");
     MoveWindow(restartNote, left, y + Scale(44), Scale(650), Scale(48), FALSE);
-    y += Scale(102);
+    y += Scale(104);
+    settingsSections_.back().bottom = y;
+    settingsContentHeight_ = y + Scale(12);
 
-    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
-    info.nMin = 0;
-    info.nMax = y;
+    // Snapshot the original layout in DIPs. Controls remain direct children
+    // so existing GetDlgItem, WM_COMMAND, keyboard capture and UIA still work.
+    for (HWND control = GetWindow(window, GW_CHILD); control;
+         control = GetWindow(control, GW_HWNDNEXT)) {
+        RECT bounds{};
+        GetWindowRect(control, &bounds);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
+        wchar_t cls[32]{};
+        GetClassNameW(control, cls, static_cast<int>(std::size(cls)));
+        if (_wcsicmp(cls, WC_COMBOBOXW) == 0) {
+            RECT dropped{};
+            if (SendMessageW(control, CB_GETDROPPEDCONTROLRECT, 0,
+                             reinterpret_cast<LPARAM>(&dropped))) {
+                bounds.bottom = bounds.top + std::max(bounds.bottom - bounds.top,
+                    dropped.bottom - dropped.top);
+            }
+        }
+        const int dpi = static_cast<int>(dpi_ ? dpi_ : 96);
+        settingsPlacements_.push_back({control, RECT{
+            MulDiv(bounds.left, 96, dpi), MulDiv(bounds.top, 96, dpi),
+            MulDiv(bounds.right, 96, dpi), MulDiv(bounds.bottom, 96, dpi)}});
+    }
+    for (size_t i = 0; i < settingsSections_.size(); ++i) {
+        auto& section = settingsSections_[i];
+        section.navigation = CreateThemedButton(window, section.title.c_str(),
+            SettingsNavigationBase + static_cast<int>(i));
+    }
+    LayoutSettingsContent(window, 0);
+}
+
+void Application::LayoutSettingsContent(HWND window, int requestedScroll) {
+    if (settingsPlacements_.empty() || settingsSections_.empty()) return;
     RECT client{};
     GetClientRect(window, &client);
-    info.nPage = static_cast<UINT>(std::max(1L, client.bottom));
-    info.nPos = 0;
+    const int width = std::max(1L, client.right);
+    const int height = std::max(1L, client.bottom);
+    // When the monitor is too narrow, fall back to the original single-column
+    // settings list. A sidebar must never make settings inaccessible.
+    settingsSidebarWidth_ = width >= Scale(870) && height >= Scale(380) ? Scale(176) : 0;
+    const int contentWidth = width - settingsSidebarWidth_;
+    const int layoutWidth = std::max(1, std::min(Scale(704), contentWidth));
+    const int origin = settingsSidebarWidth_ + std::max(0, (contentWidth - layoutWidth) / 2);
+    const int maxScroll = std::max({0, settingsContentHeight_ - height,
+        settingsSections_.back().top - Scale(16)});
+    settingsScrollPosition_ = std::clamp(requestedScroll, 0, maxScroll);
+    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
+    info.nMin = 0;
+    info.nMax = maxScroll + height - 1;
+    info.nPage = static_cast<UINT>(height);
+    info.nPos = settingsScrollPosition_;
     SetScrollInfo(window, SB_VERT, &info, TRUE);
+    for (const auto& placement : settingsPlacements_) {
+        const RECT& r = placement.logicalRect;
+        const int left = origin + MulDiv(r.left, layoutWidth, 704);
+        const int right = origin + MulDiv(r.right, layoutWidth, 704);
+        SetWindowPos(placement.control, nullptr, left,
+            Scale(r.top) - settingsScrollPosition_, std::max(1, right - left),
+            std::max(1, Scale(r.bottom - r.top)), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    settingsActiveSection_ = 0;
+    for (size_t i = 0; i < settingsSections_.size(); ++i) {
+        auto& section = settingsSections_[i];
+        if (section.top <= settingsScrollPosition_ + Scale(20)) settingsActiveSection_ = i;
+        if (settingsSidebarWidth_ > 0) {
+            SetWindowPos(section.navigation, nullptr, Scale(10), Scale(68 + static_cast<int>(i) * 40),
+                settingsSidebarWidth_ - Scale(20), Scale(36), SWP_NOZORDER | SWP_NOACTIVATE);
+            ShowWindow(section.navigation, SW_SHOWNA);
+            InvalidateRect(section.navigation, nullptr, FALSE);
+        } else {
+            ShowWindow(section.navigation, SW_HIDE);
+        }
+    }
+    InvalidateRect(window, nullptr, TRUE);
+}
+
+void Application::PaintSettingsWindow(HWND window) {
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(window, &paint);
+    RECT client{};
+    GetClientRect(window, &client);
+    theme_.FillBackground(dc, client, theme_.Palette().window);
+    const int contentWidth = std::max(1, static_cast<int>(client.right) - settingsSidebarWidth_);
+    const int layoutWidth = std::max(1, std::min(Scale(704), contentWidth));
+    const int origin = settingsSidebarWidth_ + std::max(0, (contentWidth - layoutWidth) / 2);
+    for (const auto& section : settingsSections_) {
+        RECT card{origin + MulDiv(12, layoutWidth, 704),
+            section.top - settingsScrollPosition_,
+            origin + layoutWidth - MulDiv(12, layoutWidth, 704),
+            section.bottom - settingsScrollPosition_};
+        if (card.bottom <= client.top || card.top >= client.bottom) continue;
+        theme_.DrawCard(dc, card, theme_.Palette().window, dpi_);
+    }
+    if (settingsSidebarWidth_ > 0) {
+        const RECT sidebar{0, 0, settingsSidebarWidth_, client.bottom};
+        theme_.FillBackground(dc, sidebar, theme_.Palette().chrome);
+        const RECT divider{settingsSidebarWidth_ - 1, 0, settingsSidebarWidth_, client.bottom};
+        theme_.FillBackground(dc, divider, theme_.Palette().border);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, theme_.Palette().text);
+        const HGDIOBJ oldFont = SelectObject(dc, titleFont_);
+        RECT title{Scale(18), Scale(16), settingsSidebarWidth_ - Scale(12), Scale(44)};
+        DrawTextW(dc, L"小窗设置", -1, &title, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        SelectObject(dc, uiFont_);
+        SetTextColor(dc, theme_.Palette().secondaryText);
+        RECT note{Scale(18), Scale(43), settingsSidebarWidth_ - Scale(12), Scale(64)};
+        DrawTextW(dc, L"修改即时保存", -1, &note, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        if (oldFont) SelectObject(dc, oldFont);
+    }
+    EndPaint(window, &paint);
 }
 
 void Application::ReadSettingsControls() {
@@ -2541,8 +2688,20 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         theme_.ApplyWindowTheme(window);
         ApplyThemeToWindowTree(window, theme_.IsDark());
         return 0;
+    case WM_SIZE:
+        LayoutSettingsContent(window, settingsScrollPosition_);
+        return 0;
+    case WM_PAINT:
+        PaintSettingsWindow(window);
+        return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        if (id >= SettingsNavigationBase &&
+            static_cast<size_t>(id - SettingsNavigationBase) < settingsSections_.size()) {
+            CancelHotkeyCapture();
+            LayoutSettingsContent(window, settingsSections_[id - SettingsNavigationBase].top - Scale(16));
+            return 0;
+        }
         if (id >= SettingsHotkeyBase && id < SettingsHotkeyBase + static_cast<int>(kHotkeyCount)) {
             BeginHotkeyCapture(static_cast<HotkeyAction>(id - SettingsHotkeyBase));
             return 0;
@@ -2625,14 +2784,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         default: break;
         }
         next = std::clamp(next, info.nMin, std::max(info.nMin, info.nMax - static_cast<int>(info.nPage) + 1));
-        if (next != info.nPos) {
-            ScrollWindowEx(window, 0, info.nPos - next, nullptr, nullptr, nullptr, nullptr,
-                           SW_INVALIDATE | SW_ERASE | SW_SCROLLCHILDREN);
-            info.fMask = SIF_POS;
-            info.nPos = next;
-            SetScrollInfo(window, SB_VERT, &info, TRUE);
-            settingsScrollPosition_ = next;
-        }
+        if (next != info.nPos) LayoutSettingsContent(window, next);
         return 0;
     }
     case WM_MOUSEWHEEL:
@@ -2664,8 +2816,9 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
     case WM_CTLCOLORBTN: {
         HDC dc = reinterpret_cast<HDC>(wParam);
         SetTextColor(dc, theme_.Palette().text);
+        SetBkColor(dc, theme_.Palette().surface);
         SetBkMode(dc, TRANSPARENT);
-        return reinterpret_cast<LRESULT>(theme_.WindowBrush());
+        return reinterpret_cast<LRESULT>(theme_.SurfaceBrush());
     }
     case WM_ERASEBKGND: {
         RECT client{}; GetClientRect(window, &client);
@@ -2679,6 +2832,8 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         ShowWindow(window, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        settingsPlacements_.clear();
+        settingsSections_.clear();
         settingsWindow_ = nullptr;
         return 0;
     default:

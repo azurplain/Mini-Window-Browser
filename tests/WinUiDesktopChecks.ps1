@@ -8,8 +8,18 @@ function Assert-KeyboardNavigation($process, [string]$target, [string]$title) {
         [WinUiDesktopInput]::GetForegroundWindow() -eq $hwnd -and
             [WinUiSmokeNative]::IsTypingGuardActive($hwnd)
     }
+    $edit = Get-Control $hwnd 'Browser.Address'
+    $pattern = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $previous = $pattern.Current.Value
     [WinUiDesktopInput]::ReplaceAddressAndEnter($target)
-    Wait-Check 'Ctrl+A replaced address and Enter reached the requested page' { Is-Page $process $title }
+    try {
+        Wait-Check 'Ctrl+A replaced address and Enter reached the requested page' { Is-Page $process $title }
+    } catch {
+        $now = $pattern.Current.Value
+        $process.Refresh()
+        throw ("{0} Wanted={1}; actual title={2}; field matches target={3}; field is unchanged={4}; characters={5}" -f
+            $_.Exception.Message, $title, $process.MainWindowTitle, ($now -eq $target), ($now -eq $previous), $now.Length)
+    }
 }
 
 function Test-WebViewDesktopClick($process, [string]$expected) {
@@ -156,9 +166,14 @@ function Test-DesktopFrame($process) {
 
 function Test-DesktopSoak($process, [int]$seconds, [string]$fixture) {
     if ($seconds -lt 15) { return }
-    Assert-KeyboardNavigation $process $fixture 'WinUI smoke'
     $process.Refresh()
     $hwnd = $process.MainWindowHandle
+    [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
+    $box = Get-Control $hwnd 'Browser.Address'
+    $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($fixture)
+    $go = Get-Control $hwnd 'Browser.Go'
+    $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-Check 'the soak fixture opens' { Is-Page $process 'WinUI smoke' }
     $baselineCpu = $process.TotalProcessorTime.TotalMilliseconds
     $peakMiB = $process.WorkingSet64 / 1MB
     $beforeFailures = @(((Read-ProcessLog $process) -split '\r?\n') |

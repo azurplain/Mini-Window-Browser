@@ -499,15 +499,23 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
             if (!model->syncingAddress && IsWindow(model->addressProxy))
                 SetWindowTextW(model->addressProxy,sender.template as<c::TextBox>().Text().c_str());
         });
-        address.KeyDown([command](auto const&,x::Input::KeyRoutedEventArgs const& args) {
+        const auto submitAddress = [model, command](c::TextBox const& visibleAddress) {
+            // Enter or a Go click can arrive before the TextChanged bridge
+            // has copied the final keystrokes to the hidden native adapter.
+            if (!visibleAddress || !IsWindow(model->addressProxy)) return;
+            SetWindowTextW(model->addressProxy, visibleAddress.Text().c_str());
+            command(1002);
+        };
+        address.KeyDown([submitAddress](auto const& sender, x::Input::KeyRoutedEventArgs const& args) {
             if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
-                command(1002); args.Handled(true);
+                submitAddress(sender.template as<c::TextBox>());
+                args.Handled(true);
             }
         });
         address.GotFocus([focusChanged](auto const&,auto const&) { focusChanged(); });
         address.LostFocus([focusChanged](auto const&,auto const&) { focusChanged(); });
         row.Children().Append(address);
-        auto go = Button(L"前往",[command]{command(1002);});
+        auto go = Button(L"前往",[model, submitAddress]{ submitAddress(model->address); });
         x::Automation::AutomationProperties::SetAutomationId(go, L"Browser.Go");
         c::Grid::SetColumn(go,1);
         row.Children().Append(go);

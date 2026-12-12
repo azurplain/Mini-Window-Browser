@@ -220,10 +220,23 @@ TabTitle0=Startup
     $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Wait-Check 'WinUI address and Go navigate to page A' { Is-Page $first 'WinUI smoke' }
     Write-Host 'PASS: address box focus, hotkey suppression and address navigation via UI Automation'
+    $keyboardError = $null
     if ($DesktopInput) {
-        Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
-        Assert-KeyboardNavigation $first $url 'WinUI smoke'
-        Write-Host 'PASS: real Ctrl+A, keyboard address entry and Enter in both directions'
+        try {
+            Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
+            Assert-KeyboardNavigation $first $url 'WinUI smoke'
+            Write-Host 'PASS: real Ctrl+A, keyboard address entry and Enter in both directions'
+        } catch {
+            $keyboardError = $_.Exception.Message
+            Write-Warning $keyboardError
+            # Keep independent desktop scenarios running and retain the
+            # original keyboard assertion as a failure at the end.
+            $control = Get-Control $window 'Browser.Address'
+            $control.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($url)
+            $go = Get-Control $window 'Browser.Go'
+            $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Wait-Check 'restore fixture after failed keyboard regression' { Is-Page $first 'WinUI smoke' }
+        }
     }
     Send-WindowMessage $window 0x0111 1010 # WM_COMMAND / Settings
     $settingsClass = 'XiaoChuangSettingsV14Smoke'
@@ -329,6 +342,7 @@ TabTitle0=Startup
     }
     Write-Host 'PASS: missing bootstrap DLL shows a runtime error and exits without overwriting settings'
     if ($repeatError) { throw $repeatError }
+    if ($keyboardError) { throw $keyboardError }
 } finally {
     foreach ($process in $processes) {
         if (-not $process.HasExited) {

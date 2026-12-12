@@ -117,7 +117,7 @@ TabTitle0=Startup
     function Test-ImmersionEdges($process) {
         $process.Refresh()
         $window = $process.MainWindowHandle
-        $geometry = ((Read-ProcessLog $process) -split '\r?\n' | Where-Object { $_ -match 'window\.restore\.applied' })[-1]
+        $geometry = @((Read-ProcessLog $process) -split '\r?\n' | Where-Object { $_ -match 'window\.restore\.applied' })[-1]
         $monitor = Get-Rectangle $geometry 'monitor'
         $size = [Math]::Min(650, $monitor[2] - 16)
         foreach ($gap in 0, 5) {
@@ -135,8 +135,8 @@ TabTitle0=Startup
                     Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' }).Count -gt $oldCount
             }
             $lines = (Read-ProcessLog $process) -split '\r?\n'
-            $from = ($lines | Where-Object { $_ -match 'window\.mode\.before mode=normal .*action=immersion' })[-1]
-            $to = ($lines | Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' })[-1]
+            $from = @($lines | Where-Object { $_ -match 'window\.mode\.before mode=normal .*action=immersion' })[-1]
+            $to = @($lines | Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' })[-1]
             $original = Get-Rectangle $from 'window'
             if ($original[0] -ne $x) { throw "Win32 test window did not reach the intended x=$x." }
             $beforePage = Get-Rectangle $from 'webview_client'
@@ -154,7 +154,7 @@ TabTitle0=Startup
                 @((Read-ProcessLog $process) -split '\r?\n' |
                     Where-Object { $_ -match 'window\.mode\.changed mode=normal ' }).Count -gt $restoreCount
             }
-            $restored = ((Read-ProcessLog $process) -split '\r?\n' |
+            $restored = @((Read-ProcessLog $process) -split '\r?\n' |
                 Where-Object { $_ -match 'window\.mode\.changed mode=normal ' })[-1]
             if (((Get-Rectangle $restored 'window') -join ',') -ne ($original -join ',')) {
                 throw "Leaving immersion did not restore original Win32 geometry (gap=$gap)."
@@ -262,6 +262,18 @@ TabTitle0=Startup
         (Read-ProcessLog $restart) -match 'navigation\.completed generation=[2-9] .*success=1\b'
     }
     Write-Host 'PASS: rebuilt WebView2 controller navigated successfully'
+    $restart.Refresh()
+    $window = $restart.MainWindowHandle
+    $beforeCpu = $restart.TotalProcessorTime.TotalMilliseconds
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt 12; ++$i) { Send-WindowMessage $window 0x0111 1003 }
+    Wait-Check 'twelve queued tab creations completed' { (Is-TabCount 13) -and (Is-Page $restart 'WinUI second tab') }
+    Send-WindowMessage $window 0x805A 3 # WM_APP+90 / Close all tabs
+    Wait-Check 'close all tabs restored a usable home tab' { (Is-TabCount 1) -and (Is-Page $restart 'WinUI second tab') }
+    $restart.Refresh()
+    Write-Host ('PASS: 12 queued tab creates and close-all; elapsed_ms={0} app_cpu_ms={1:F0} app_working_set_mib={2:F1}' -f
+        $elapsed.ElapsedMilliseconds, ($restart.TotalProcessorTime.TotalMilliseconds - $beforeCpu),
+        ($restart.WorkingSet64 / 1MB))
     Close-Checked $restart
     Write-Host 'PASS: clean restart and shutdown'
     if ($repeatError) { throw $repeatError }

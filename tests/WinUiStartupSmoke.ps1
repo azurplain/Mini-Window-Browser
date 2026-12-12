@@ -6,7 +6,9 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ("XiaoChuang-winui-" + [guid]::New
 New-Item -ItemType Directory -Path $stage | Out-Null
 $processes = @()
 try {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+    Add-Type -Path (Join-Path $PSScriptRoot 'WinUiDesktopInput.cs') -ReferencedAssemblies System.Windows.Forms, System.Drawing
+    . (Join-Path $PSScriptRoot 'WinUiDesktopChecks.ps1')
     Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -41,7 +43,7 @@ public static class WinUiSmokeNative {
     }
     $exe = Join-Path $stage 'XiaoChuang.exe'
     $page = Join-Path $stage 'startup.html'
-    '<!doctype html><meta charset="utf-8"><title>WinUI smoke</title><p>Local fixture</p>' |
+    '<!doctype html><meta charset="utf-8"><title>WinUI smoke</title><style>html{background:#1b684f}</style><script>document.addEventListener("click",()=>document.title="WinUI clicked")</script>' |
         Set-Content -LiteralPath $page -Encoding utf8
     $url = [Uri]::new($page).AbsoluteUri
     $otherPage = Join-Path $stage 'other.html'
@@ -54,6 +56,8 @@ public static class WinUiSmokeNative {
 HomeUrl=$homeUri
 SystemTray=0
 ImmersionStyle=0
+HoleRadius=45
+AutoHideOpacityPercent=65
 SnapThreshold=20
 AutoPause=1
 DisableHkOnTyping=1
@@ -210,6 +214,9 @@ TabTitle0=Startup
     $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Wait-Check 'WinUI address and Go navigate to page A' { Is-Page $first 'WinUI smoke' }
     Write-Host 'PASS: address box focus, hotkey suppression and address navigation via UI Automation'
+    Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
+    Assert-KeyboardNavigation $first $url 'WinUI smoke'
+    Write-Host 'PASS: real Ctrl+A, keyboard address entry and Enter in both directions'
     Send-WindowMessage $window 0x0111 1010 # WM_COMMAND / Settings
     $settingsClass = 'XiaoChuangSettingsV14Smoke'
     Wait-Check 'settings window opens' {
@@ -254,6 +261,7 @@ TabTitle0=Startup
     Wait-Check 'settings host hidden before geometry smoke' {
         -not [WinUiSmokeNative]::IsWindowVisible([WinUiSmokeNative]::FindWindowByClass($settingsClass))
     }
+    Test-WebViewDesktopClick $restart 'WinUI clicked'
     Test-ImmersionEdges $restart
     $restart.Refresh()
     Send-WindowMessage $restart.MainWindowHandle 0x8044 0 # WM_APP+68 / RecreateWebView
@@ -262,6 +270,7 @@ TabTitle0=Startup
         (Read-ProcessLog $restart) -match 'navigation\.completed generation=[2-9] .*success=1\b'
     }
     Write-Host 'PASS: rebuilt WebView2 controller navigated successfully'
+    Test-DesktopImmersion $restart $false
     $restart.Refresh()
     $window = $restart.MainWindowHandle
     $beforeCpu = $restart.TotalProcessorTime.TotalMilliseconds
@@ -276,6 +285,13 @@ TabTitle0=Startup
         ($restart.WorkingSet64 / 1MB))
     Close-Checked $restart
     Write-Host 'PASS: clean restart and shutdown'
+    (Get-Content -LiteralPath $ini -Raw) -replace '(?m)^ImmersionStyle=0\r?$', 'ImmersionStyle=1' |
+        Set-Content -LiteralPath $ini -Encoding ascii
+    $autoProcess = Start-Process -FilePath $exe -WorkingDirectory $stage -PassThru
+    $processes += $autoProcess
+    Wait-Ready $autoProcess
+    Test-DesktopImmersion $autoProcess $true
+    Close-Checked $autoProcess
     if ($repeatError) { throw $repeatError }
 } finally {
     foreach ($process in $processes) {

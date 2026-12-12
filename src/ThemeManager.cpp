@@ -76,60 +76,127 @@ void ThemeManager::ApplyWindowTheme(HWND window) const {
 }
 
 void ThemeManager::DrawOwnerButton(const DRAWITEMSTRUCT& item, const std::wstring& text,
-                                   bool accent, bool danger, COLORREF background) const {
+                                   bool accent, bool danger, COLORREF background,
+                                   bool subtle, bool active, const wchar_t* glyph,
+                                   bool leadingGlyph) const {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-    const bool selected = (item.itemState & ODS_SELECTED) != 0;
-    COLORREF fill = palette_.surface;
-    COLORREF stroke = palette_.border;
-    COLORREF textColor = palette_.text;
-    if (accent) {
-        fill = selected ? palette_.accentHover : palette_.accent;
-        stroke = fill;
-        textColor = RGB(255, 255, 255);
-    } else if (danger) {
-        fill = selected ? RGB(220, 64, 80) : palette_.danger;
-        stroke = fill;
-        textColor = RGB(255, 255, 255);
-    } else if (selected) {
-        fill = palette_.surfacePressed;
-    } else if ((item.itemState & ODS_HOTLIGHT) != 0) {
-        fill = palette_.surfaceHover;
-    }
-    if (disabled) textColor = palette_.secondaryText;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool hover = (item.itemState & ODS_HOTLIGHT) != 0;
+    const UINT dpi = item.hwndItem ? GetDpiForWindow(item.hwndItem) : 96;
+    const auto scale = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi ? dpi : 96), 96); };
     if (background == CLR_INVALID) background = palette_.window;
-    DrawRoundedControl(item.hDC, item.rcItem, fill, stroke, text, textColor, 7.0f, background);
+    COLORREF fill = subtle ? background : palette_.surface;
+    COLORREF stroke = subtle ? background : palette_.border;
+    COLORREF textColor = palette_.text;
+    if (!disabled && danger && (hover || pressed)) {
+        fill = stroke = palette_.danger;
+        textColor = RGB(255, 255, 255);
+    } else if (!disabled && accent) {
+        fill = stroke = pressed || hover ? palette_.accentHover : palette_.accent;
+        textColor = palette_.accentText;
+    } else if (active && !disabled) {
+        fill = stroke = palette_.accentTint;
+        textColor = palette_.accent;
+    } else if (!disabled && (pressed || hover)) {
+        fill = stroke = pressed ? palette_.surfacePressed : palette_.surfaceHover;
+    } else if (disabled) {
+        textColor = palette_.secondaryText;
+    }
+    RECT rect = item.rcItem;
+    FillBackground(item.hDC, rect, background);
+    InflateRect(&rect, -scale(2), -scale(2));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    DrawRoundedControl(item.hDC, rect, fill, stroke, L"", textColor,
+                       static_cast<float>(scale(6)), background);
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, textColor);
+    // Segoe Fluent Icons is available on Windows 11; fall back to MDL2
+    // on Windows 10, then to the native caption text if neither is installed.
+    if (glyph) {
+        HFONT iconFont = CreateFontW(-scale(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH, L"Segoe Fluent Icons");
+        HGDIOBJ oldFont = iconFont ? SelectObject(item.hDC, iconFont) : nullptr;
+        wchar_t face[LF_FACESIZE]{};
+        if (!iconFont || !GetTextFaceW(item.hDC, LF_FACESIZE, face) ||
+            _wcsicmp(face, L"Segoe Fluent Icons") != 0) {
+            if (oldFont) SelectObject(item.hDC, oldFont);
+            if (iconFont) DeleteObject(iconFont);
+            iconFont = CreateFontW(-scale(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH, L"Segoe MDL2 Assets");
+            oldFont = iconFont ? SelectObject(item.hDC, iconFont) : nullptr;
+            if (!iconFont || !GetTextFaceW(item.hDC, LF_FACESIZE, face) ||
+                _wcsicmp(face, L"Segoe MDL2 Assets") != 0) glyph = nullptr;
+        }
+        if (glyph) {
+            RECT iconRect = rect;
+            if (leadingGlyph) {
+                iconRect.left += scale(7);
+                iconRect.right = iconRect.left + scale(24);
+            }
+            DrawTextW(item.hDC, glyph, -1, &iconRect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        if (oldFont) SelectObject(item.hDC, oldFont);
+        if (iconFont) DeleteObject(iconFont);
+    }
+    if (!glyph || leadingGlyph) {
+        RECT caption = rect;
+        if (leadingGlyph) caption.left += scale(glyph ? 38 : 12);
+        DrawTextW(item.hDC, text.c_str(), static_cast<int>(text.size()), &caption,
+            (leadingGlyph ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE |
+            DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
     if ((item.itemState & ODS_FOCUS) != 0) {
-        RECT focus = item.rcItem;
-        InflateRect(&focus, -3, -3);
+        RECT focus = rect;
+        InflateRect(&focus, -scale(2), -scale(2));
         DrawFocusRect(item.hDC, &focus);
     }
 }
 
 void ThemeManager::DrawTab(const DRAWITEMSTRUCT& item, const std::wstring& title, bool selected) const {
-    COLORREF fill = selected ? palette_.surface : palette_.chrome;
-    if ((item.itemState & ODS_SELECTED) != 0) fill = palette_.surfacePressed;
+    const UINT dpi = item.hwndItem ? GetDpiForWindow(item.hwndItem) : 96;
+    const auto scale = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi ? dpi : 96), 96); };
+    const COLORREF fill = selected ? palette_.surface : palette_.chrome;
     RECT rect = item.rcItem;
-    InflateRect(&rect, -2, -2);
-    DrawRoundedControl(item.hDC, rect, fill, selected ? palette_.accent : palette_.border,
-                       L"", palette_.text, 8.0f, palette_.chrome);
-    SetBkMode(item.hDC, TRANSPARENT);
-    SetTextColor(item.hDC, palette_.text);
-    const int width = rect.right - rect.left;
-    const int height = rect.bottom - rect.top;
-    const int closeWidth = std::min(width,
-        std::max(16, std::min(std::max(24, height), width / 2)));
-    const bool showClose = selected || width >= 64;
-    RECT titleRect = rect;
-    titleRect.left += std::min(10, std::max(2, width / 8));
-    if (showClose) titleRect.right -= closeWidth;
-    DrawTextW(item.hDC, title.c_str(), static_cast<int>(title.size()), &titleRect,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    if (showClose) {
-        RECT closeRect = rect;
-        closeRect.left = closeRect.right - closeWidth;
-        DrawTextW(item.hDC, L"×", 1, &closeRect,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    FillBackground(item.hDC, rect, palette_.chrome);
+    InflateRect(&rect, -scale(2), -scale(2));
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    DrawRoundedControl(item.hDC, rect, fill, selected ? palette_.border : fill,
+        L"", palette_.text, static_cast<float>(scale(6)), palette_.chrome);
+    if (selected && rect.right - rect.left > scale(12)) {
+        RECT indicator{rect.left + scale(6), rect.top + scale(2),
+                       rect.right - scale(6), rect.top + scale(4)};
+        FillBackground(item.hDC, indicator, palette_.accent);
     }
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, selected ? palette_.text : palette_.secondaryText);
+    // The clickable close area must match HandleTabMouseDown's original item
+    // geometry, including on high-DPI displays.
+    const int width = item.rcItem.right - item.rcItem.left;
+    const int height = item.rcItem.bottom - item.rcItem.top;
+    const int closeWidth = std::min(width,
+        std::max(scale(16), std::min(std::max(scale(24), height), width / 2)));
+    const bool showClose = selected || width >= scale(64);
+    RECT titleRect = rect;
+    titleRect.left += std::min(scale(10), std::max(scale(2), width / 8));
+    if (showClose) titleRect.right = item.rcItem.right - closeWidth;
+    DrawTextW(item.hDC, title.c_str(), static_cast<int>(title.size()), &titleRect,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (showClose) {
+        RECT closeRect = item.rcItem;
+        closeRect.left = closeRect.right - closeWidth;
+        SetTextColor(item.hDC, palette_.secondaryText);
+        DrawTextW(item.hDC, L"×", 1, &closeRect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+void ThemeManager::DrawCard(HDC dc, const RECT& rect, COLORREF background, UINT dpi) const {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    DrawRoundedControl(dc, rect, palette_.surface, palette_.border, L"", palette_.text,
+        static_cast<float>(MulDiv(8, static_cast<int>(dpi ? dpi : 96), 96)), background);
 }
 
 void ThemeManager::FillBackground(HDC dc, const RECT& rect, COLORREF color) const {
@@ -151,17 +218,19 @@ bool ThemeManager::SystemPrefersDark() {
 
 void ThemeManager::RebuildPalette() {
     if (dark_) {
-        palette_.window = RGB(19, 21, 29);
-        palette_.chrome = RGB(26, 29, 40);
-        palette_.surface = RGB(37, 41, 55);
-        palette_.surfaceHover = RGB(48, 53, 70);
-        palette_.surfacePressed = RGB(58, 63, 82);
-        palette_.text = RGB(241, 243, 250);
-        palette_.secondaryText = RGB(170, 176, 199);
-        palette_.border = RGB(67, 72, 94);
-        palette_.accent = RGB(100, 108, 255);
-        palette_.accentHover = RGB(121, 128, 255);
-        palette_.danger = RGB(207, 54, 70);
+        palette_.window = RGB(28, 31, 36);
+        palette_.chrome = RGB(22, 25, 31);
+        palette_.surface = RGB(37, 42, 50);
+        palette_.surfaceHover = RGB(48, 55, 65);
+        palette_.surfacePressed = RGB(57, 67, 79);
+        palette_.text = RGB(242, 244, 247);
+        palette_.secondaryText = RGB(179, 187, 199);
+        palette_.border = RGB(58, 66, 77);
+        palette_.accent = RGB(96, 181, 255);
+        palette_.accentHover = RGB(130, 196, 255);
+        palette_.accentText = RGB(14, 35, 53);
+        palette_.accentTint = RGB(35, 63, 89);
+        palette_.danger = RGB(196, 43, 28);
     } else {
         palette_ = ThemePalette{};
     }

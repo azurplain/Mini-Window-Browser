@@ -54,13 +54,27 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             (Read-ProcessLog $process) -match "window\.mode\.changed mode=$mode "
         }
         $entered = $true
+        # Pin the sink immediately below the browser in the same z-order band,
+        # so no runner terminal or shell surface sits between them.
+        if (-not [WinUiSmokeNative]::SetWindowPos($sink.Handle, $hwnd, $normal.Left, $normal.Top,
+            ($normal.Right - $normal.Left), ($normal.Bottom - $normal.Top), 0x50)) {
+            throw 'Could not place the independent test window immediately below the browser.'
+        }
         $immersed = [WinUiDesktopInput]::Bounds($hwnd)
         # Positive control: the former title row is now exposed and should
         # deliver a click to the sink even if the covered case fails.
         $controlX = $immersed.Left + 100
         $controlY = [int](($normal.Top + $immersed.Top) / 2)
-        if ([WinUiDesktopInput]::RootAt($controlX, $controlY) -ne $sink.Handle) {
-            throw "Click target is not exposed at control point ($controlX,$controlY)."
+        try {
+            Wait-Check 'the former title row exposes the independent window' {
+                [WinUiDesktopInput]::RootAt($controlX, $controlY) -eq $sink.Handle
+            }
+        } catch {
+            $root = [WinUiDesktopInput]::RootAt($controlX, $controlY)
+            $target = [WinUiDesktopInput]::Bounds($sink.Handle)
+            throw ("{0}; point=({1},{2}); hit_root={3}; browser={4}; sink={5}; sink bounds=({6},{7},{8},{9})" -f
+                $_.Exception.Message, $controlX, $controlY, $root, $hwnd, $sink.Handle,
+                $target.Left, $target.Top, $target.Right, $target.Bottom)
         }
         [WinUiDesktopInput]::Click($controlX, $controlY)
         Wait-Check 'control mouse click reached the exposed test window' { $sink.Clicks -ge 1 }
@@ -130,8 +144,12 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
         if ($entered -and -not $restored) {
             # Restore only after a failed check, so independent smoke cases can
             # still run. The original failure remains visible and fails CI.
+            Start-Sleep -Milliseconds 350
             Send-WindowMessage $hwnd 0x0312 101
-            Start-Sleep -Milliseconds 400
+            Wait-Check 'restore normal window after a failed immersion assertion' {
+                $box = Get-Control $hwnd 'Browser.Address'
+                $box -and -not $box.Current.IsOffscreen
+            }
         }
         $sink.Dispose()
     }
@@ -210,6 +228,7 @@ function Test-DesktopSoak($process, [int]$seconds, [string]$fixture) {
     $process.Refresh()
     $hwnd = $process.MainWindowHandle
     [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
+    Wait-Check 'address box present before starting continuous WebView checks' { Get-Control $hwnd 'Browser.Address' }
     $box = Get-Control $hwnd 'Browser.Address'
     $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($fixture)
     $go = Get-Control $hwnd 'Browser.Go'

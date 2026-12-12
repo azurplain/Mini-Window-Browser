@@ -165,6 +165,7 @@ public static class WinUiDesktopInput
                         panel.Text = "XiaoChuang desktop smoke click target";
                         panel.StartPosition = FormStartPosition.Manual;
                         panel.FormBorderStyle = FormBorderStyle.None;
+                        panel.TopMost = true;
                         panel.BackColor = Color.Magenta;
                         panel.Bounds = new Rectangle(x, y, width, height);
                         panel.Shown += delegate { Handle = panel.Handle; shown.Set(); };

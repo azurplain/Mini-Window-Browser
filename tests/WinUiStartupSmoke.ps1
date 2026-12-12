@@ -12,6 +12,9 @@ using System;
 using System.Runtime.InteropServices;
 public static class WinUiSmokeNative {
     [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
+        int width, int height, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
     public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string cls, string title);
@@ -44,12 +47,14 @@ public static class WinUiSmokeNative {
     $otherPage = Join-Path $stage 'other.html'
     '<!doctype html><meta charset="utf-8"><title>WinUI second tab</title><p>Other fixture</p>' |
         Set-Content -LiteralPath $otherPage -Encoding utf8
-    $home = [Uri]::new($otherPage).AbsoluteUri
+    $homeUri = [Uri]::new($otherPage).AbsoluteUri
     $ini = Join-Path $stage 'config.ini'
     @"
 [Settings]
-HomeUrl=$home
+HomeUrl=$homeUri
 SystemTray=0
+ImmersionStyle=0
+SnapThreshold=20
 AutoPause=1
 DisableHkOnTyping=1
 [Session]
@@ -104,6 +109,60 @@ TabTitle0=Startup
     function Is-TabCount([int]$count) {
         return (Get-Content -LiteralPath $ini -Raw) -match "(?m)^TabCount=$count\r?$"
     }
+    function Get-Rectangle([string]$line, [string]$name) {
+        $match = [regex]::Match($line, ('(?:^| )' + $name + '=\((-?\d+),(-?\d+),(\d+),(\d+)\)'))
+        if (-not $match.Success) { throw "Missing rectangle $name from mode log: $line" }
+        @(1..4 | ForEach-Object { [int]$match.Groups[$_].Value })
+    }
+    function Test-ImmersionEdges($process) {
+        $process.Refresh()
+        $window = $process.MainWindowHandle
+        $geometry = ((Read-ProcessLog $process) -split '\r?\n' | Where-Object { $_ -match 'window\.restore\.applied' })[-1]
+        $monitor = Get-Rectangle $geometry 'monitor'
+        $size = [Math]::Min(650, $monitor[2] - 16)
+        foreach ($gap in 0, 5) {
+            # The five-pixel offset is a controlled equivalent of a Ctrl drag
+            # that ends inside snap distance without touching the monitor edge.
+            $x = $monitor[0] + $gap
+            $y = $monitor[1] + 100
+            if (-not [WinUiSmokeNative]::SetWindowPos($window, [IntPtr]::Zero,
+                $x, $y, $size, 420, 0x14)) { throw 'Could not place test window.' }
+            $oldCount = @((Read-ProcessLog $process) -split '\r?\n' |
+                Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' }).Count
+            Send-WindowMessage $window 0x0312 101 # WM_HOTKEY / Immersion
+            Wait-Check 'entered circular immersion' {
+                @((Read-ProcessLog $process) -split '\r?\n' |
+                    Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' }).Count -gt $oldCount
+            }
+            $lines = (Read-ProcessLog $process) -split '\r?\n'
+            $from = ($lines | Where-Object { $_ -match 'window\.mode\.before mode=normal .*action=immersion' })[-1]
+            $to = ($lines | Where-Object { $_ -match 'window\.mode\.changed mode=immersion_hole' })[-1]
+            $original = Get-Rectangle $from 'window'
+            if ($original[0] -ne $x) { throw "Win32 test window did not reach the intended x=$x." }
+            $beforePage = Get-Rectangle $from 'webview_client'
+            $afterPage = Get-Rectangle $to 'webview_client'
+            $immersedRect = Get-Rectangle $to 'window'
+            $expectedX = if ($gap -eq 0) { $monitor[0] } else { $x + $beforePage[0] }
+            if ($immersedRect[0] -ne $expectedX -or
+                $beforePage[2] -ne $afterPage[2] -or $beforePage[3] -ne $afterPage[3]) {
+                throw "Unexpected immersive geometry (gap=$gap): $from / $to"
+            }
+            Start-Sleep -Milliseconds 300 # Production debounce for the same window hotkey
+            $restoreCount = @($lines | Where-Object { $_ -match 'window\.mode\.changed mode=normal ' }).Count
+            Send-WindowMessage $window 0x0312 101
+            Wait-Check 'returned from immersion' {
+                @((Read-ProcessLog $process) -split '\r?\n' |
+                    Where-Object { $_ -match 'window\.mode\.changed mode=normal ' }).Count -gt $restoreCount
+            }
+            $restored = ((Read-ProcessLog $process) -split '\r?\n' |
+                Where-Object { $_ -match 'window\.mode\.changed mode=normal ' })[-1]
+            if (((Get-Rectangle $restored 'window') -join ',') -ne ($original -join ',')) {
+                throw "Leaving immersion did not restore original Win32 geometry (gap=$gap)."
+            }
+            Start-Sleep -Milliseconds 300
+        }
+        Write-Host 'PASS: Windows HWND/WebView2 bounds for exact edge docking and a five-pixel gap'
+    }
     function Close-Checked($process) {
         $process.Refresh()
         if (-not $process.CloseMainWindow()) { throw "Could not post WM_CLOSE to $($process.Id)." }
@@ -124,6 +183,7 @@ TabTitle0=Startup
     if (-not $second.WaitForExit(12000)) { $repeatError = 'Duplicate launch did not exit.' }
     elseif ($second.ExitCode -ne 0) { $repeatError = "Duplicate launch returned $($second.ExitCode), not success." }
     if ($first.HasExited) { throw 'First instance exited during duplicate launch.' }
+    if (-not $repeatError) { Write-Host 'PASS: duplicate launch exited successfully and kept the first instance running' }
     # Deliver the same messages that the toolbar callbacks enqueue; this
     # exercises the running browser and session but isn't a visual input test.
     $first.Refresh()
@@ -191,10 +251,20 @@ TabTitle0=Startup
     }
     Send-WindowMessage ([WinUiSmokeNative]::FindWindowByClass($settingsClass)) 0x0010 0
     Write-Host 'PASS: updated setting restored into the visible control after restart'
+    Wait-Check 'settings host hidden before geometry smoke' {
+        -not [WinUiSmokeNative]::IsWindowVisible([WinUiSmokeNative]::FindWindowByClass($settingsClass))
+    }
+    Test-ImmersionEdges $restart
+    $restart.Refresh()
+    Send-WindowMessage $restart.MainWindowHandle 0x8044 0 # WM_APP+68 / RecreateWebView
+    Wait-Check 'WebView2 recreation loaded the local page' {
+        (Read-ProcessLog $restart) -match 'webview\.recovery\.begin' -and
+        (Read-ProcessLog $restart) -match 'navigation\.completed generation=[2-9] .*success=1\b'
+    }
+    Write-Host 'PASS: rebuilt WebView2 controller navigated successfully'
     Close-Checked $restart
     Write-Host 'PASS: clean restart and shutdown'
     if ($repeatError) { throw $repeatError }
-    Write-Host 'PASS: duplicate launch exited successfully and kept the first instance running'
 } finally {
     foreach ($process in $processes) {
         if (-not $process.HasExited) {

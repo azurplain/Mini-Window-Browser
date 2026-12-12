@@ -190,10 +190,19 @@ int Application::Run(HINSTANCE instance, int showCommand) {
             (message.hwnd == settingsWindow_ || IsChild(settingsWindow_, message.hwnd))) {
             if (HandleHotkeyCaptureKey(static_cast<UINT>(message.wParam))) continue;
         }
-        if (modernSettings_ && settingsWindow_ && message.message == WM_MOUSEWHEEL &&
-            (message.hwnd == settingsWindow_ || IsChild(settingsWindow_, message.hwnd)) &&
-            modernUi_.ScrollDialogWheel(settingsWindow_, GET_WHEEL_DELTA_WPARAM(message.wParam),
-                                       {GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)})) continue;
+        if (modernSettings_ && settingsWindow_ && message.message == WM_MOUSEWHEEL) {
+            const POINT mouse{GET_X_LPARAM(message.lParam), GET_Y_LPARAM(message.lParam)};
+            const bool settingsTarget =
+                GetAncestor(WindowFromPoint(mouse), GA_ROOT) == settingsWindow_;
+            const bool handled = settingsTarget &&
+                modernUi_.ScrollDialogWheel(settingsWindow_, GET_WHEEL_DELTA_WPARAM(message.wParam), mouse);
+#ifdef XIAOCHUANG_SMOKE_TEST
+            logs_.Write("ui.smoke.settings_wheel",
+                "delta=" + std::to_string(GET_WHEEL_DELTA_WPARAM(message.wParam)) +
+                " target=" + std::to_string(settingsTarget) + " handled=" + std::to_string(handled));
+#endif
+            if (handled) continue;
+        }
         if (modernUi_.PreTranslate(message)) continue;
         const auto dispatchDialog = [&message](HWND dialog) {
             return dialog && IsWindowVisible(dialog) &&

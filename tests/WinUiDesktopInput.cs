@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Text;
 using System.Windows.Forms;
 
 public static class WinUiDesktopInput
@@ -34,6 +35,14 @@ public static class WinUiDesktopInput
     private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr window, uint flag);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int maximum);
+    public static string ClassName(IntPtr window) {
+        var value = new StringBuilder(128);
+        GetClassName(window, value, value.Capacity);
+        return value.ToString();
+    }
 
     public static IntPtr RootAt(int x, int y) {
         var hit = WindowFromPoint(new Point { X = x, Y = y });

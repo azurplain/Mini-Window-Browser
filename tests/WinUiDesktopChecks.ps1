@@ -61,23 +61,31 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             throw 'Could not place the independent test window immediately below the browser.'
         }
         $immersed = [WinUiDesktopInput]::Bounds($hwnd)
-        # Positive control: the former title row is now exposed and should
-        # deliver a click to the sink even if the covered case fails.
-        $controlX = $immersed.Left + 100
+        # Verify the test sink separately. On a shared CI desktop another
+        # utility window can cover the old title strip even while the actual
+        # click-through point is usable; use an exposed candidate, or briefly
+        # raise the sink for its positive control and then restore z-order.
         $controlY = [int](($normal.Top + $immersed.Top) / 2)
-        try {
-            Wait-Check 'the former title row exposes the independent window' {
+        $controlX = $null
+        foreach ($offset in 100, 220, 350, 460) {
+            $candidate = $normal.Left + $offset
+            if ([WinUiDesktopInput]::RootAt($candidate, $controlY) -eq $sink.Handle) {
+                $controlX = $candidate
+                break
+            }
+        }
+        if ($null -eq $controlX) {
+            [void][WinUiSmokeNative]::SetWindowPos($sink.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)
+            $controlX = $normal.Left + 220
+            Wait-Check 'independent window exposed for its control click' {
                 [WinUiDesktopInput]::RootAt($controlX, $controlY) -eq $sink.Handle
             }
-        } catch {
-            $root = [WinUiDesktopInput]::RootAt($controlX, $controlY)
-            $target = [WinUiDesktopInput]::Bounds($sink.Handle)
-            throw ("{0}; point=({1},{2}); hit_root={3}; browser={4}; sink={5}; sink bounds=({6},{7},{8},{9})" -f
-                $_.Exception.Message, $controlX, $controlY, $root, $hwnd, $sink.Handle,
-                $target.Left, $target.Top, $target.Right, $target.Bottom)
         }
         [WinUiDesktopInput]::Click($controlX, $controlY)
         Wait-Check 'control mouse click reached the exposed test window' { $sink.Clicks -ge 1 }
+        if (-not [WinUiSmokeNative]::SetWindowPos($sink.Handle, $hwnd, 0, 0, 0, 0, 0x13)) {
+            throw 'Could not return click sink behind the browser.'
+        }
         $centerX = [int](($immersed.Left + $immersed.Right) / 2)
         $centerY = [int](($immersed.Top + $immersed.Bottom) / 2)
         [void][WinUiDesktopInput]::SetCursorPos($centerX, $centerY)
@@ -287,9 +295,27 @@ function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
     $bounds = $element.Current.BoundingRectangle
     $x = [int]($bounds.Left + $bounds.Width / 2)
     $y = [int]($bounds.Top + $bounds.Height / 2)
-    [WinUiDesktopInput]::Wheel($x, $y, -480)
+    # Positive control for the provider/scroll range independent of mouse
+    # delivery. Reset back to the top before checking real wheel input.
+    $scroll.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, 100)
+    Wait-Check 'settings scroll provider reaches the bottom' { $scroll.Current.VerticalScrollPercent -gt 90 }
+    $scroll.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, 0)
+    Wait-Check 'settings scroll provider returns to the top' { $scroll.Current.VerticalScrollPercent -lt 1 }
+    [void][WinUiDesktopInput]::SetCursorPos($x, $y)
+    Start-Sleep -Milliseconds 150
+    $hit = [WinUiDesktopInput]::RootAt($x, $y)
+    if ($hit -ne $hwnd) {
+        throw "Settings scroll point ($x,$y) hits $hit ([class $([WinUiDesktopInput]::ClassName($hit))]), expected $hwnd."
+    }
+    for ($notch=0; $notch -lt 4; ++$notch) {
+        [WinUiDesktopInput]::Wheel($x, $y, -120)
+        Start-Sleep -Milliseconds 65
+    }
     Wait-Check 'physical wheel scrolls WinUI settings content down' { $scroll.Current.VerticalScrollPercent -gt 5 }
-    [WinUiDesktopInput]::Wheel($x, $y, 480)
+    for ($notch=0; $notch -lt 4; ++$notch) {
+        [WinUiDesktopInput]::Wheel($x, $y, 120)
+        Start-Sleep -Milliseconds 65
+    }
     Wait-Check 'physical wheel returns WinUI settings content to top' { $scroll.Current.VerticalScrollPercent -lt 1 }
     Write-Host 'PASS: actual mouse sidebar selection and bidirectional WinUI settings scrolling'
 }

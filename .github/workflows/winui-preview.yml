@@ -106,3 +106,22 @@ jobs:
           name: Mini-Window-Browser-v1.5.0-winui-preview.1-x64
           path: Mini-Window-Browser-v1.5.0-winui-preview.1-x64.zip
           if-no-files-found: error
+      - name: Run WinUI and WebView2 startup smoke
+        if: github.ref == 'refs/heads/codex/v1.5-stability-20261212'
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-1.7.3-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/1.7/1.7.250606001/windowsappruntimeinstall-x64.exe' -OutFile $runtime
+          $installer = Start-Process -FilePath $runtime -ArgumentList '--quiet' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Runtime installation failed: $($installer.ExitCode)" }
+          msbuild '小窗.slnx' /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:SmokeTestAsInvoker=true /m /v:minimal /nologo
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke build failed' }
+          $stage = Join-Path $env:RUNNER_TEMP 'XiaoChuang-smoke-bin'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          $root = 'Mini-Window-Browser-v1.5.0-winui-preview.1-x64'
+          Copy-Item (Join-Path $root 'WebView2Loader.dll') $stage
+          Copy-Item (Join-Path $root 'Microsoft.WindowsAppRuntime.Bootstrap.dll') $stage
+          Copy-Item 'x64/Release/XiaoChuang.exe' $stage
+          & './tests/WinUiStartupSmoke.ps1' -BuildDirectory $stage

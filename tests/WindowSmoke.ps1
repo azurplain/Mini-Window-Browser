@@ -371,6 +371,23 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     }
     $settings = [XcNative]::GetLastActivePopup($window)
+    # Sidebar navigation scrolls the existing direct-child controls rather
+    # than creating duplicate controls or changing their command IDs.
+    $navGeneral = [XcNative]::GetDlgItem($settings, 2300)
+    $navAbout = [XcNative]::GetDlgItem($settings, 2306)
+    $aboutControl = [XcNative]::GetDlgItem($settings, 2015)
+    $beforeAbout = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($aboutControl, [ref]$beforeAbout)
+    [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2306, $navAbout)
+    $afterAbout = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($aboutControl, [ref]$afterAbout)
+    [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2300, $navGeneral)
+    $restoredAbout = New-Object XcNative+RECT
+    [void][XcNative]::GetWindowRect($aboutControl, [ref]$restoredAbout)
+    $results.SettingsSectionNavigation =
+        $navGeneral -ne [IntPtr]::Zero -and $navAbout -ne [IntPtr]::Zero -and
+        $aboutControl -ne [IntPtr]::Zero -and $afterAbout.Top -lt $beforeAbout.Top -and
+        $restoredAbout.Top -eq $beforeAbout.Top
     $style = [XcNative]::GetDlgItem($settings, 2003)
     $zoomToggle = [XcNative]::GetDlgItem($settings, 2020)
     $zoomEdit = [XcNative]::GetDlgItem($settings, 2021)

@@ -47,8 +47,6 @@ public:
                          bool subtle = false, bool active = false,
                          const wchar_t* glyph = nullptr, bool leadingGlyph = false) const;
     void DrawCard(HDC dc, const RECT& rect, COLORREF background, UINT dpi) const;
-    void DrawSettingsSwitch(HDC dc, const RECT& rect, const std::wstring& text,
-                            bool checked, bool enabled, bool focused, UINT dpi) const;
     void DrawTab(const DRAWITEMSTRUCT& item, const std::wstring& title, bool selected) const;
     void FillBackground(HDC dc, const RECT& rect, COLORREF color) const;
     HBRUSH WindowBrush() const noexcept { return windowBrush_; }

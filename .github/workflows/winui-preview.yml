@@ -12,7 +12,7 @@ permissions:
 # Avoid overlapping validations for the same release branch/ref.
 concurrency:
   group: winui-preview-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/codex/v1.5-stability-20261212' }}
 
 jobs:
   windows-winui-preview:

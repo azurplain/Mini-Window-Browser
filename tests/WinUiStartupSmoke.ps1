@@ -6,6 +6,22 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ("XiaoChuang-winui-" + [guid]::New
 New-Item -ItemType Directory -Path $stage | Out-Null
 $processes = @()
 try {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class WinUiSmokeNative {
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string cls, string title);
+    public static IntPtr FindWindowByClass(string cls) => FindWindow(cls, null);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+}
+'@
+
     foreach ($name in 'XiaoChuang.exe', 'WebView2Loader.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll') {
         Copy-Item -LiteralPath (Join-Path $BuildDirectory $name) -Destination $stage
     }
@@ -14,19 +30,26 @@ try {
     '<!doctype html><meta charset="utf-8"><title>WinUI smoke</title><p>Local fixture</p>' |
         Set-Content -LiteralPath $page -Encoding utf8
     $url = [Uri]::new($page).AbsoluteUri
+    $otherPage = Join-Path $stage 'other.html'
+    '<!doctype html><meta charset="utf-8"><title>WinUI second tab</title><p>Other fixture</p>' |
+        Set-Content -LiteralPath $otherPage -Encoding utf8
+    $home = [Uri]::new($otherPage).AbsoluteUri
+    $ini = Join-Path $stage 'config.ini'
     @"
 [Settings]
-HomeUrl=$url
+HomeUrl=$home
 SystemTray=0
 [Session]
 TabCount=1
 TabUrl0=$url
 TabTitle0=Startup
-"@ | Set-Content -LiteralPath (Join-Path $stage 'config.ini') -Encoding ascii
+"@ | Set-Content -LiteralPath $ini -Encoding ascii
 
     function Read-ProcessLog($process) {
         $prefix = ' pid=' + $process.Id + ' '
-        @(Get-ChildItem -LiteralPath $stage -Filter 'XiaoChuang-*.log' -File -Recurse |
+        $logDir = Join-Path $stage 'logs'
+        if (-not (Test-Path -LiteralPath $logDir)) { return '' }
+        @(Get-ChildItem -LiteralPath $logDir -Filter 'XiaoChuang-*.log' -File |
             Get-Content | Where-Object { $_.Contains($prefix) }) -join "`n"
     }
     function Wait-Ready($process) {
@@ -41,6 +64,26 @@ TabTitle0=Startup
             Start-Sleep -Milliseconds 250
         } while ([DateTime]::UtcNow -lt $deadline)
         throw 'Timed out waiting for the WinUI toolbar and successful navigation to the local page.'
+    }
+    function Wait-Check([string]$name, [scriptblock]$check) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(20)
+        do {
+            if (& $check) { return }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw "Timed out: $name"
+    }
+    function Send-WindowMessage([IntPtr]$window, [uint32]$msg, [uint32]$arg, [int]$value = 0) {
+        if (-not [WinUiSmokeNative]::PostMessage($window, $msg, [UIntPtr]::new($arg), [IntPtr]::new($value))) {
+            throw ("PostMessage failed {0:X}: {1}" -f $msg, [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+    }
+    function Is-Page($process, [string]$title) {
+        $process.Refresh()
+        return (-not $process.HasExited) -and $process.MainWindowTitle.StartsWith($title + ' - ')
+    }
+    function Is-TabCount([int]$count) {
+        return (Get-Content -LiteralPath $ini -Raw) -match "(?m)^TabCount=$count\r?$"
     }
     function Close-Checked($process) {
         $process.Refresh()
@@ -62,11 +105,35 @@ TabTitle0=Startup
     if (-not $second.WaitForExit(12000)) { $repeatError = 'Duplicate launch did not exit.' }
     elseif ($second.ExitCode -ne 0) { $repeatError = "Duplicate launch returned $($second.ExitCode), not success." }
     if ($first.HasExited) { throw 'First instance exited during duplicate launch.' }
+    # Deliver the same messages that the toolbar callbacks enqueue; this
+    # exercises the running browser and session but isn't a visual input test.
+    $first.Refresh()
+    $window = $first.MainWindowHandle
+    Send-WindowMessage $window 0x0111 1003 # WM_COMMAND / AddTab
+    Wait-Check 'new tab and local page B' { (Is-Page $first 'WinUI second tab') -and (Is-TabCount 2) }
+    Send-WindowMessage $window 0x805A 0 0 # WM_APP+90 / Select tab 0
+    Wait-Check 'switch to local page A' { Is-Page $first 'WinUI smoke' }
+    Send-WindowMessage $window 0x805A 1 0 # WM_APP+90 / Close tab 0
+    Wait-Check 'close active tab and return to B' { (Is-Page $first 'WinUI second tab') -and (Is-TabCount 1) }
+    Write-Host 'PASS: tab creation, switching and closing, driven via window messages'
+    Send-WindowMessage $window 0x0111 1010 # WM_COMMAND / Settings
+    $settingsClass = 'XiaoChuangSettingsV14Smoke'
+    Wait-Check 'settings window opens' {
+        $hwnd = [WinUiSmokeNative]::FindWindowByClass($settingsClass)
+        [uint32]$ownerId = 0
+        $null = [WinUiSmokeNative]::GetWindowThreadProcessId($hwnd, [ref]$ownerId)
+        $ownerId -eq $first.Id -and [WinUiSmokeNative]::IsWindowVisible($hwnd)
+    }
+    $settingsWindow = [WinUiSmokeNative]::FindWindowByClass($settingsClass)
+    Send-WindowMessage $settingsWindow 0x0010 0 # WM_CLOSE
+    Wait-Check 'settings window closes' { -not [WinUiSmokeNative]::IsWindowVisible($settingsWindow) }
+    Write-Host 'PASS: settings host showed and hid'
     Close-Checked $first
     Write-Host 'PASS: first instance shut down normally'
     $restart = Start-Process -FilePath $exe -WorkingDirectory $stage -PassThru
     $processes += $restart
     Wait-Ready $restart
+    Wait-Check 'restart restored page B' { Is-Page $restart 'WinUI second tab' }
     Close-Checked $restart
     Write-Host 'PASS: clean restart and shutdown'
     if ($repeatError) { throw $repeatError }

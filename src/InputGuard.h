@@ -23,7 +23,8 @@ public:
     InputGuard(const InputGuard&) = delete;
     InputGuard& operator=(const InputGuard&) = delete;
 
-    bool Start(HWND applicationWindow, StateCallback callback);
+    bool Start(HWND applicationWindow, StateCallback callback,
+               std::function<bool(HWND)> localTextFocus = {});
     void Stop();
     void SetNativeEdit(HWND edit) noexcept { nativeEdit_ = edit; }
     void SetEnabled(bool enabled);
@@ -54,6 +55,7 @@ private:
     HANDLE workerThread_ = nullptr;
     std::shared_ptr<WorkerState> workerState_;
     StateCallback callback_;
+    std::function<bool(HWND)> localTextFocus_;
     bool enabled_ = true;
     bool webTyping_ = false;
     bool typing_ = false;

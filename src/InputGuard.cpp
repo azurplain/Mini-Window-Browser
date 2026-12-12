@@ -112,10 +112,12 @@ InputGuard::~InputGuard() {
     Stop();
 }
 
-bool InputGuard::Start(HWND applicationWindow, StateCallback callback) {
+bool InputGuard::Start(HWND applicationWindow, StateCallback callback,
+                       std::function<bool(HWND)> localTextFocus) {
     Stop();
     applicationWindow_ = applicationWindow;
     callback_ = std::move(callback);
+    localTextFocus_ = std::move(localTextFocus);
     enabled_ = true;
     instance_ = this;
 
@@ -169,6 +171,7 @@ void InputGuard::Stop() {
     }
     workerState_.reset();
     callback_ = {};
+    localTextFocus_ = {};
     applicationWindow_ = nullptr;
     nativeEdit_ = nullptr;
     webTyping_ = false;
@@ -287,7 +290,8 @@ bool InputGuard::DetectSystemTextInput() {
         if (!focusedWindow) return false;
         wchar_t className[128]{};
         GetClassNameW(focusedWindow, className, static_cast<int>(std::size(className)));
-        return focusedWindow == nativeEdit_ || IsEditableClassName(className);
+        return focusedWindow == nativeEdit_ || IsEditableClassName(className) ||
+            (localTextFocus_ && localTextFocus_(focusedWindow));
     }
     if (!ShouldInspectTextInputProcess(false, externalObservationArmed_)) return false;
 

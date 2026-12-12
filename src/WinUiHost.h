@@ -37,6 +37,8 @@ public:
         std::function<void(int,int)> tabAction, std::function<void(int)> command,
         std::function<void()> focusChanged);
     bool HasToolbar() const noexcept;
+    bool HasTextFocus(HWND focusedWindow) const;
+    void CloseToolbar() noexcept;
     void LayoutToolbar(const RECT& tabs, const RECT& navigation);
     void ShowToolbar(bool visible);
     void SyncTabs(const std::vector<TabData>& tabs, int selected);

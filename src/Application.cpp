@@ -285,7 +285,8 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
 
     ShowWindow(mainWindow_, showCommand == SW_HIDE ? SW_SHOWNORMAL : showCommand);
     UpdateWindow(mainWindow_);
-    inputGuardStarted_ = inputGuard_.Start(mainWindow_, [this](bool) { RefreshHotkeys(); });
+    inputGuardStarted_ = inputGuard_.Start(mainWindow_, [this](bool) { RefreshHotkeys(); },
+        [this](HWND focused) { return modernUi_.HasTextFocus(focused); });
     inputGuard_.SetNativeEdit(addressEdit_);
     inputGuard_.SetEnabled(state_.settings.disableHotkeysOnTyping);
     SetTimer(mainWindow_, kInputFallbackTimerId, 1000, nullptr);
@@ -915,6 +916,8 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         KillTimer(window, kInputFallbackTimerId);
         SaveConfiguration();
         LogWindowState("window.shutdown.geometry");
+        // Close the XAML children while the native host still exists.
+        modernUi_.CloseToolbar();
         PostQuitMessage(0);
         return 0;
     default:

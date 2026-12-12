@@ -58,11 +58,21 @@ struct IslandApplication : x::ApplicationT<IslandApplication, m::IXamlMetadataPr
 struct Island {
     h::DesktopWindowXamlSource source{nullptr};
     x::FrameworkElement root{nullptr};
+    HWND window = nullptr;
     void Open(HWND parent, x::FrameworkElement const& element) {
         source = h::DesktopWindowXamlSource();
         source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(parent));
         root = element;
         source.Content(root);
+        window = winrt::Microsoft::UI::GetWindowFromWindowId(source.SiteBridge().WindowId());
+    }
+    bool HasTextFocus(HWND focusedWindow) const {
+        // XAML can remember logical focus while focus is actually in WebView2
+        // or another window. Require native focus inside this island as well.
+        if (!window || !focusedWindow ||
+            (focusedWindow != window && !IsChild(window, focusedWindow)) || !root) return false;
+        const auto xamlRoot = root.XamlRoot();
+        return xamlRoot && bool(x::Input::FocusManager::GetFocusedElement(xamlRoot).try_as<c::TextBox>());
     }
     void Bounds(const RECT& r) {
         if (source) source.SiteBridge().MoveAndResize({
@@ -78,6 +88,7 @@ struct Island {
         try { if (source) source.Close(); } catch (...) {}
         source = nullptr;
         root = nullptr;
+        window = nullptr;
     }
 };
 
@@ -181,6 +192,7 @@ struct WinUiHost::Impl {
     HWND addressProxy = nullptr;
     bool syncingTabs = false;
     bool syncingAddress = false;
+    std::function<void()> textFocusChanged;
     std::unordered_map<HWND,std::unique_ptr<Dialog>> dialogs;
 
     void Sync(Dialog& dialog) {
@@ -290,7 +302,11 @@ struct WinUiHost::Impl {
                     SetWindowTextW(proxy, value.c_str());
                 }
             });
-            edit.LostFocus([changed](auto const&, auto const&) { changed(EN_KILLFOCUS); });
+            edit.GotFocus([notify = textFocusChanged](auto const&, auto const&) { if (notify) notify(); });
+            edit.LostFocus([changed, notify = textFocusChanged](auto const&, auto const&) {
+                changed(EN_KILLFOCUS);
+                if (notify) notify();
+            });
             edit.KeyDown([changed](auto const&, x::Input::KeyRoutedEventArgs const& args) {
                 if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
                     changed(EN_KILLFOCUS); args.Handled(true);
@@ -406,8 +422,7 @@ void WinUiHost::Shutdown() noexcept {
     if (!impl_) return;
     for (auto& pair : impl_->dialogs) pair.second->island.Close();
     impl_->dialogs.clear();
-    impl_->tabsIsland.Close(); impl_->navigationIsland.Close();
-    impl_->tabView = nullptr; impl_->address = nullptr; impl_->star = nullptr;
+    CloseToolbar();
     impl_->app = nullptr;
     try { if (impl_->queue) impl_->queue.ShutdownQueue(); } catch (...) {}
     impl_->queue = nullptr;
@@ -429,6 +444,7 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
     std::function<void()> focusChanged) {
     try {
         impl_->addressProxy = addressProxy;
+        impl_->textFocusChanged = focusChanged;
         auto* model = impl_.get();
         c::TabView tabs;
         tabs.TabWidthMode(c::TabViewWidthMode::Equal);
@@ -512,10 +528,28 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         SetTheme(impl_->mode);
         return true;
     } catch (...) {
-        impl_->tabsIsland.Close(); impl_->navigationIsland.Close();
-        impl_->tabView=nullptr; impl_->address=nullptr; impl_->star=nullptr;
+        CloseToolbar();
         return false;
     }
+}
+void WinUiHost::CloseToolbar() noexcept {
+    impl_->syncingTabs = true;
+    impl_->syncingAddress = true;
+    impl_->tabsIsland.Close();
+    impl_->navigationIsland.Close();
+    impl_->tabView = nullptr;
+    impl_->address = nullptr;
+    impl_->star = nullptr;
+    impl_->addressProxy = nullptr;
+    impl_->textFocusChanged = {};
+    impl_->syncingTabs = false;
+    impl_->syncingAddress = false;
+}
+bool WinUiHost::HasTextFocus(HWND focusedWindow) const {
+    if (impl_->navigationIsland.HasTextFocus(focusedWindow)) return true;
+    for (const auto& pair : impl_->dialogs)
+        if (pair.second->island.HasTextFocus(focusedWindow)) return true;
+    return false;
 }
 bool WinUiHost::HasToolbar() const noexcept { return bool(impl_->tabView) && bool(impl_->address); }
 void WinUiHost::LayoutToolbar(const RECT& tabs,const RECT& navigation) {

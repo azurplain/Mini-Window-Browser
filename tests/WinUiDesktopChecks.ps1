@@ -61,30 +61,32 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             throw 'Could not place the independent test window immediately below the browser.'
         }
         $immersed = [WinUiDesktopInput]::Bounds($hwnd)
-        # Verify the test sink separately. On a shared CI desktop another
-        # utility window can cover the old title strip even while the actual
-        # click-through point is usable; use an exposed candidate, or briefly
-        # raise the sink for its positive control and then restore z-order.
-        $controlY = [int](($normal.Top + $immersed.Top) / 2)
-        $controlX = $null
-        foreach ($offset in 100, 220, 350, 460) {
-            $candidate = $normal.Left + $offset
-            if ([WinUiDesktopInput]::RootAt($candidate, $controlY) -eq $sink.Handle) {
-                $controlX = $candidate
-                break
+        if (-not $autoHide) {
+            # Verify the test sink separately. On a shared CI desktop another
+            # utility window can cover the old title strip even while the actual
+            # click-through point is usable; use an exposed candidate, or briefly
+            # raise the sink for its positive control and then restore z-order.
+            $controlY = [int](($normal.Top + $immersed.Top) / 2)
+            $controlX = $null
+            foreach ($offset in 100, 220, 350, 460) {
+                $candidate = $normal.Left + $offset
+                if ([WinUiDesktopInput]::RootAt($candidate, $controlY) -eq $sink.Handle) {
+                    $controlX = $candidate
+                    break
+                }
             }
-        }
-        if ($null -eq $controlX) {
-            [void][WinUiSmokeNative]::SetWindowPos($sink.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)
-            $controlX = $normal.Left + 220
-            Wait-Check 'independent window exposed for its control click' {
-                [WinUiDesktopInput]::RootAt($controlX, $controlY) -eq $sink.Handle
+            if ($null -eq $controlX) {
+                [void][WinUiSmokeNative]::SetWindowPos($sink.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)
+                $controlX = $normal.Left + 220
+                Wait-Check 'independent window exposed for its control click' {
+                    [WinUiDesktopInput]::RootAt($controlX, $controlY) -eq $sink.Handle
+                }
             }
-        }
-        [WinUiDesktopInput]::Click($controlX, $controlY)
-        Wait-Check 'control mouse click reached the exposed test window' { $sink.Clicks -ge 1 }
-        if (-not [WinUiSmokeNative]::SetWindowPos($sink.Handle, $hwnd, 0, 0, 0, 0, 0x13)) {
-            throw 'Could not return click sink behind the browser.'
+            [WinUiDesktopInput]::Click($controlX, $controlY)
+            Wait-Check 'control mouse click reached the exposed test window' { $sink.Clicks -ge 1 }
+            if (-not [WinUiSmokeNative]::SetWindowPos($sink.Handle, $hwnd, 0, 0, 0, 0, 0x13)) {
+                throw 'Could not return click sink behind the browser.'
+            }
         }
         $centerX = [int](($immersed.Left + $immersed.Right) / 2)
         $centerY = [int](($immersed.Top + $immersed.Bottom) / 2)
@@ -111,6 +113,10 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             }
         }
         $hit = [WinUiDesktopInput]::RootAt($centerX, $centerY)
+        if ($autoHide -and $hit -ne $sink.Handle) {
+            throw ("Transparent window hit is {0} [{1}], expected sink {2}; browser={3}, alpha={4}" -f
+                $hit, [WinUiDesktopInput]::ClassName($hit), $sink.Handle, $hwnd, [WinUiDesktopInput]::Alpha($hwnd))
+        }
         $before = $sink.Clicks
         [WinUiDesktopInput]::Click($centerX, $centerY)
         try {
@@ -292,21 +298,38 @@ function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
     $element = Get-Control $hwnd 'Settings.ScrollSurface'
     $scroll = $element.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
     if (-not $scroll.Current.VerticallyScrollable) { throw 'Long settings page does not have a scroll range.' }
-    $bounds = $element.Current.BoundingRectangle
-    $x = [int]($bounds.Left + $bounds.Width / 2)
-    $y = [int]($bounds.Top + $bounds.Height / 2)
     # Positive control for the provider/scroll range independent of mouse
-    # delivery. Reset back to the top before checking real wheel input.
+    # delivery. Reset to the top before using the physical pointer.
     $scroll.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, 100)
     Wait-Check 'settings scroll provider reaches the bottom' { $scroll.Current.VerticalScrollPercent -gt 90 }
     $scroll.SetScrollPercent([Windows.Automation.ScrollPattern]::NoScroll, 0)
     Wait-Check 'settings scroll provider returns to the top' { $scroll.Current.VerticalScrollPercent -lt 1 }
+
+    $bounds = $element.Current.BoundingRectangle
+    $frame = [WinUiDesktopInput]::Bounds($hwnd)
+    $left = [Math]::Max($frame.Left + 200, [int]$bounds.Left)
+    $right = [Math]::Min($frame.Right - 10, [int]$bounds.Right)
+    $top = [Math]::Max($frame.Top + 45, [int]$bounds.Top)
+    $bottom = [Math]::Min($frame.Bottom - 12, [int]$bounds.Bottom)
+    $point = $null
+    foreach ($fractionY in .4,.6,.25,.75) {
+        foreach ($fractionX in .68,.45,.3,.83) {
+            $cx = [int]($left + $fractionX * ($right - $left))
+            $cy = [int]($top + $fractionY * ($bottom - $top))
+            if ($left -lt $right -and $top -lt $bottom -and [WinUiDesktopInput]::RootAt($cx, $cy) -eq $hwnd) {
+                $point = @($cx,$cy)
+                break
+            }
+        }
+        if ($point) { break }
+    }
+    if (-not $point) {
+        throw "No visible hit in the settings scroll viewport. Native bounds=($($frame.Left),$($frame.Top),$($frame.Right),$($frame.Bottom)); UIA bounds=$bounds."
+    }
+    $x,$y = $point
     [void][WinUiDesktopInput]::SetCursorPos($x, $y)
     Start-Sleep -Milliseconds 150
-    $hit = [WinUiDesktopInput]::RootAt($x, $y)
-    if ($hit -ne $hwnd) {
-        throw "Settings scroll point ($x,$y) hits $hit ([class $([WinUiDesktopInput]::ClassName($hit))]), expected $hwnd."
-    }
+    Write-Host "Settings wheel target is the native settings window at ($x,$y)"
     for ($notch=0; $notch -lt 4; ++$notch) {
         [WinUiDesktopInput]::Wheel($x, $y, -120)
         Start-Sleep -Milliseconds 65

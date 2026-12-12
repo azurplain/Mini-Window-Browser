@@ -192,6 +192,10 @@ public static class WinUiDesktopInput
             if (failure != null) throw new InvalidOperationException("Click target failed.", failure);
         }
 
+        public void TryActivate() {
+            form.Invoke(new Action(() => { form.Show(); form.BringToFront(); form.Activate(); }));
+        }
+
         public void TryShowCursor() {
             form.Invoke(new Action(() => {
                 form.Cursor = Cursors.Arrow;

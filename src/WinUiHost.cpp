@@ -17,6 +17,7 @@
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
@@ -384,6 +385,10 @@ struct WinUiHost::Impl {
         if (!element) return Label(spec.label);
         if (auto control = element.try_as<c::Control>())
             control.IsEnabled(IsWindowEnabled(proxy) != FALSE);
+        x::Automation::AutomationProperties::SetAutomationId(element,
+            hstring(L"Settings." + std::to_wstring(spec.id)));
+        if (!spec.label.empty())
+            x::Automation::AutomationProperties::SetName(element, hstring(spec.label));
         content.Children().Append(element);
         card.Child(content);
         Binding binding{spec, proxy, element, card, {}};
@@ -486,6 +491,8 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         GridColumn(row,1,x::GridUnitType::Auto);
         c::TextBox address;
         address.PlaceholderText(L"搜索或输入网址");
+        x::Automation::AutomationProperties::SetAutomationId(address, L"Browser.Address");
+        x::Automation::AutomationProperties::SetName(address, L"地址栏");
         address.Text(TextOf(addressProxy));
         address.MinWidth(32);
         address.TextChanged([model](auto const& sender,auto const&) {
@@ -501,6 +508,7 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         address.LostFocus([focusChanged](auto const&,auto const&) { focusChanged(); });
         row.Children().Append(address);
         auto go = Button(L"前往",[command]{command(1002);});
+        x::Automation::AutomationProperties::SetAutomationId(go, L"Browser.Go");
         c::Grid::SetColumn(go,1);
         row.Children().Append(go);
         auto star = Button(L"☆",[command]{command(1007);});

@@ -124,4 +124,6 @@ jobs:
           Copy-Item (Join-Path $root 'WebView2Loader.dll') $stage
           Copy-Item (Join-Path $root 'Microsoft.WindowsAppRuntime.Bootstrap.dll') $stage
           Copy-Item 'x64/Release/XiaoChuang.exe' $stage
-          & './tests/WinUiStartupSmoke.ps1' -BuildDirectory $stage
+          # Windows PowerShell provides the desktop UI Automation assemblies.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File './tests/WinUiStartupSmoke.ps1' -BuildDirectory $stage
+          if ($LASTEXITCODE -ne 0) { throw 'WinUI desktop smoke failed' }

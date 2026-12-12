@@ -46,6 +46,7 @@ public:
     void SyncStar(bool starred);
     bool AttachDialog(HWND parent, const std::vector<UiGroup>& groups, bool sidebar);
     void ResizeDialog(HWND parent);
+    bool ScrollDialogWheel(HWND parent, int delta, POINT screenPoint);
     void SyncDialog(HWND parent, bool showOpacity = true);
     void CloseDialog(HWND parent) noexcept;
 private:

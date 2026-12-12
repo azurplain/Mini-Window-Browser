@@ -85,3 +85,104 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
         Write-Host "PASS: real keyboard, clipping/opacity, mouse pass-through and toolbar restoration ($mode)"
     } finally { $sink.Dispose() }
 }
+
+function Test-DesktopFrame($process) {
+    $process.Refresh()
+    $hwnd = $process.MainWindowHandle
+    $geometry = @(((Read-ProcessLog $process) -split '\r?\n') |
+        Where-Object { $_ -match 'window\.restore\.applied' })[-1]
+    $monitor = Get-Rectangle $geometry 'monitor'
+    $work = Get-Rectangle $geometry 'work'
+    $dpi = [int][regex]::Match($geometry, 'dpi=(\d+)').Groups[1].Value
+    $captionWidth = [int][Math]::Round(32 * $dpi / 96)
+    $gutter = [int][Math]::Round(18 * $dpi / 96)
+    $width = [Math]::Min(600, $work[2] - 140)
+    $height = [Math]::Min(400, $work[3] - 160)
+    if (-not [WinUiSmokeNative]::SetWindowPos($hwnd, [IntPtr]::Zero, ($monitor[0]+86),
+        ($monitor[1]+100), $width, $height, 0x14)) { throw 'Unable to place the window for the mouse drag.' }
+    [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
+    Start-Sleep -Milliseconds 250
+    foreach ($ctrlHeld in $true, $false) {
+        $rect = [WinUiDesktopInput]::Bounds($hwnd)
+        $x = $rect.Right - 3 * $captionWidth - $gutter
+        $y = $rect.Top + $gutter
+        $destinationX = $x + $monitor[0] + 5 - $rect.Left
+        # Move away before the next drag so both cases cross the OS drag threshold.
+        if ($rect.Left -lt ($monitor[0] + 40)) {
+            if (-not [WinUiSmokeNative]::SetWindowPos($hwnd, [IntPtr]::Zero, ($monitor[0]+86),
+                $rect.Top, $width, $height, 0x14)) { throw 'Could not reset starting rectangle.' }
+            Start-Sleep -Milliseconds 100
+            $rect = [WinUiDesktopInput]::Bounds($hwnd)
+            $x = $rect.Right - 3 * $captionWidth - $gutter
+        }
+        $dragCount = @(((Read-ProcessLog $process) -split '\r?\n') |
+            Where-Object { $_ -match 'window\.drag\.end' }).Count
+        [WinUiDesktopInput]::Drag($x, $y, $destinationX, $y, $ctrlHeld)
+        $wanted = if ($ctrlHeld) { $monitor[0] + 5 } else { $monitor[0] }
+        Wait-Check "drag end: Ctrl=$ctrlHeld, expected left=$wanted" {
+            @(((Read-ProcessLog $process) -split '\r?\n') |
+                Where-Object { $_ -match 'window\.drag\.end' }).Count -gt $dragCount -and
+                [WinUiDesktopInput]::Bounds($hwnd).Left -eq $wanted
+        }
+        $endLine = @(((Read-ProcessLog $process) -split '\r?\n') |
+            Where-Object { $_ -match 'window\.drag\.end' })[-1]
+        $expectedFlags = if ($ctrlHeld) { 'ctrl_used=1 snapped=0' } else { 'ctrl_used=0 snapped=1' }
+        if ($endLine -notmatch $expectedFlags) { throw "Incorrect drag state: $endLine" }
+    }
+    $rect = [WinUiDesktopInput]::Bounds($hwnd)
+    [WinUiDesktopInput]::Drag(($rect.Right - 3), ($rect.Bottom - 3),
+        ($rect.Right + 47), ($rect.Bottom + 39), $false)
+    Wait-Check 'bottom-right mouse resizing increases both dimensions' {
+        $newRect = [WinUiDesktopInput]::Bounds($hwnd)
+        $newRect.Right -gt ($rect.Right + 20) -and $newRect.Bottom -gt ($rect.Bottom + 20)
+    }
+    $rect = [WinUiDesktopInput]::Bounds($hwnd)
+    [WinUiDesktopInput]::Click(($rect.Right - [int](1.5 * $captionWidth)), ($rect.Top + $gutter))
+    Wait-Check 'caption maximize button fits the monitor work area' {
+        $max = [WinUiDesktopInput]::Bounds($hwnd)
+        $max.Left -eq $work[0] -and $max.Top -eq $work[1] -and
+            ($max.Right - $max.Left) -eq $work[2] -and ($max.Bottom - $max.Top) -eq $work[3]
+    }
+    Start-Sleep -Milliseconds 600
+    $max = [WinUiDesktopInput]::Bounds($hwnd)
+    [WinUiDesktopInput]::Click(($max.Right - [int](1.5 * $captionWidth)), ($max.Top + $gutter))
+    Wait-Check 'caption restore returns to the previous rectangle' {
+        $restored = [WinUiDesktopInput]::Bounds($hwnd)
+        $restored.Left -eq $rect.Left -and $restored.Top -eq $rect.Top -and
+            $restored.Right -eq $rect.Right -and $restored.Bottom -eq $rect.Bottom
+    }
+    Write-Host 'PASS: real Ctrl drag, normal edge snap, bottom-right resize and caption maximize/restore'
+}
+
+function Test-DesktopSoak($process, [int]$seconds, [string]$fixture) {
+    if ($seconds -lt 15) { return }
+    Assert-KeyboardNavigation $process $fixture 'WinUI smoke'
+    $process.Refresh()
+    $hwnd = $process.MainWindowHandle
+    $baselineCpu = $process.TotalProcessorTime.TotalMilliseconds
+    $peakMiB = $process.WorkingSet64 / 1MB
+    $beforeFailures = @(((Read-ProcessLog $process) -split '\r?\n') |
+        Where-Object { $_ -match 'webview\.(process_failed|recovery\.begin)' }).Count
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $count = 0
+    do {
+        ++$count
+        $view = [WinUiDesktopInput]::Bounds($hwnd)
+        $x = [int](($view.Left + $view.Right) / 2)
+        $y = [int](($view.Top + $view.Bottom) / 2)
+        Wait-Check 'rendered pixels in soak fixture' { [WinUiDesktopInput]::DesktopColorNear($x, $y, 27, 104, 79) }
+        [WinUiDesktopInput]::Click($x, $y)
+        Wait-Check "WebView click $count in soak fixture" { Is-Page $process "WinUI clicked $count" }
+        $process.Refresh()
+        $peakMiB = [Math]::Max($peakMiB, $process.WorkingSet64 / 1MB)
+        Write-Host ("Soak sample {0}; seconds={1:F0}; app_working_set_mib={2:F1}" -f
+            $count, $watch.Elapsed.TotalSeconds, ($process.WorkingSet64 / 1MB))
+        if ($watch.Elapsed.TotalSeconds -lt $seconds) { Start-Sleep -Seconds 10 }
+    } while ($watch.Elapsed.TotalSeconds -lt $seconds)
+    $afterFailures = @(((Read-ProcessLog $process) -split '\r?\n') |
+        Where-Object { $_ -match 'webview\.(process_failed|recovery\.begin)' }).Count
+    if ($afterFailures -ne $beforeFailures) { throw 'Unexpected WebView process failure or recovery during soak.' }
+    Write-Host ('PASS: local-page render/input soak, seconds={0:F0} clicks={1} sampled_peak_main_mib={2:F1} main_cpu_ms={3:F0}' -f
+        $watch.Elapsed.TotalSeconds, $count, $peakMiB,
+        ($process.TotalProcessorTime.TotalMilliseconds - $baselineCpu))
+}

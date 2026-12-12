@@ -1,4 +1,7 @@
-param([Parameter(Mandatory)][string]$BuildDirectory)
+param(
+    [Parameter(Mandatory)][string]$BuildDirectory,
+    [switch]$DesktopInput
+)
 
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::UserInteractive) { throw 'WinUI smoke requires an interactive Windows session.' }
@@ -6,9 +9,12 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ("XiaoChuang-winui-" + [guid]::New
 New-Item -ItemType Directory -Path $stage | Out-Null
 $processes = @()
 try {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
-    Add-Type -Path (Join-Path $PSScriptRoot 'WinUiDesktopInput.cs') -ReferencedAssemblies System.Windows.Forms, System.Drawing
-    . (Join-Path $PSScriptRoot 'WinUiDesktopChecks.ps1')
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    if ($DesktopInput) {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        Add-Type -Path (Join-Path $PSScriptRoot 'WinUiDesktopInput.cs') -ReferencedAssemblies System.Windows.Forms, System.Drawing
+        . (Join-Path $PSScriptRoot 'WinUiDesktopChecks.ps1')
+    }
     Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -43,7 +49,7 @@ public static class WinUiSmokeNative {
     }
     $exe = Join-Path $stage 'XiaoChuang.exe'
     $page = Join-Path $stage 'startup.html'
-    '<!doctype html><meta charset="utf-8"><title>WinUI smoke</title><style>html{background:#1b684f}</style><script>document.addEventListener("click",()=>document.title="WinUI clicked")</script>' |
+    '<!doctype html><meta charset="utf-8"><title>WinUI smoke</title><style>html{background:#1b684f}</style><script>let n=0;document.addEventListener("click",()=>document.title="WinUI clicked "+(++n))</script>' |
         Set-Content -LiteralPath $page -Encoding utf8
     $url = [Uri]::new($page).AbsoluteUri
     $otherPage = Join-Path $stage 'other.html'
@@ -214,9 +220,11 @@ TabTitle0=Startup
     $go.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Wait-Check 'WinUI address and Go navigate to page A' { Is-Page $first 'WinUI smoke' }
     Write-Host 'PASS: address box focus, hotkey suppression and address navigation via UI Automation'
-    Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
-    Assert-KeyboardNavigation $first $url 'WinUI smoke'
-    Write-Host 'PASS: real Ctrl+A, keyboard address entry and Enter in both directions'
+    if ($DesktopInput) {
+        Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
+        Assert-KeyboardNavigation $first $url 'WinUI smoke'
+        Write-Host 'PASS: real Ctrl+A, keyboard address entry and Enter in both directions'
+    }
     Send-WindowMessage $window 0x0111 1010 # WM_COMMAND / Settings
     $settingsClass = 'XiaoChuangSettingsV14Smoke'
     Wait-Check 'settings window opens' {
@@ -261,7 +269,10 @@ TabTitle0=Startup
     Wait-Check 'settings host hidden before geometry smoke' {
         -not [WinUiSmokeNative]::IsWindowVisible([WinUiSmokeNative]::FindWindowByClass($settingsClass))
     }
-    Test-WebViewDesktopClick $restart 'WinUI clicked'
+    if ($DesktopInput) {
+        Test-WebViewDesktopClick $restart 'WinUI clicked 1'
+        Test-DesktopFrame $restart
+    }
     Test-ImmersionEdges $restart
     $restart.Refresh()
     Send-WindowMessage $restart.MainWindowHandle 0x8044 0 # WM_APP+68 / RecreateWebView
@@ -270,7 +281,7 @@ TabTitle0=Startup
         (Read-ProcessLog $restart) -match 'navigation\.completed generation=[2-9] .*success=1\b'
     }
     Write-Host 'PASS: rebuilt WebView2 controller navigated successfully'
-    Test-DesktopImmersion $restart $false
+    if ($DesktopInput) { Test-DesktopImmersion $restart $false }
     $restart.Refresh()
     $window = $restart.MainWindowHandle
     $beforeCpu = $restart.TotalProcessorTime.TotalMilliseconds
@@ -283,15 +294,40 @@ TabTitle0=Startup
     Write-Host ('PASS: 12 queued tab creates and close-all; elapsed_ms={0} app_cpu_ms={1:F0} app_working_set_mib={2:F1}' -f
         $elapsed.ElapsedMilliseconds, ($restart.TotalProcessorTime.TotalMilliseconds - $beforeCpu),
         ($restart.WorkingSet64 / 1MB))
+    if ($DesktopInput -and $env:XC_DESKTOP_SOAK_SECONDS) {
+        Test-DesktopSoak $restart ([int]$env:XC_DESKTOP_SOAK_SECONDS) $url
+    }
     Close-Checked $restart
     Write-Host 'PASS: clean restart and shutdown'
-    (Get-Content -LiteralPath $ini -Raw) -replace '(?m)^ImmersionStyle=0\r?$', 'ImmersionStyle=1' |
-        Set-Content -LiteralPath $ini -Encoding ascii
-    $autoProcess = Start-Process -FilePath $exe -WorkingDirectory $stage -PassThru
-    $processes += $autoProcess
-    Wait-Ready $autoProcess
-    Test-DesktopImmersion $autoProcess $true
-    Close-Checked $autoProcess
+    if ($DesktopInput) {
+        (Get-Content -LiteralPath $ini -Raw) -replace '(?m)^ImmersionStyle=0\r?$', 'ImmersionStyle=1' |
+            Set-Content -LiteralPath $ini -Encoding ascii
+        $autoProcess = Start-Process -FilePath $exe -WorkingDirectory $stage -PassThru
+        $processes += $autoProcess
+        Wait-Ready $autoProcess
+        Test-DesktopImmersion $autoProcess $true
+        Close-Checked $autoProcess
+    }
+    # Simulate an incomplete portable package without changing the installed
+    # runtime or the normal build's directory.
+    $missingBootstrap = Join-Path $stage 'missing-bootstrap'
+    New-Item -ItemType Directory -Path $missingBootstrap | Out-Null
+    foreach ($name in 'XiaoChuang.exe', 'WebView2Loader.dll') {
+        Copy-Item -LiteralPath (Join-Path $BuildDirectory $name) -Destination $missingBootstrap
+    }
+    $missingExe = Join-Path $missingBootstrap 'XiaoChuang.exe'
+    $missingProcess = Start-Process -FilePath $missingExe -WorkingDirectory $missingBootstrap -PassThru
+    $processes += $missingProcess
+    Wait-Check 'incomplete package shows a WinUI runtime error instead of the browser' {
+        $missingProcess.Refresh()
+        if ($missingProcess.HasExited) { throw "Missing-bootstrap launch exited before showing its error: $($missingProcess.ExitCode)" }
+        $missingProcess.MainWindowTitle.StartsWith('WinUI 3')
+    }
+    if (-not $missingProcess.CloseMainWindow() -or -not $missingProcess.WaitForExit(5000) -or
+        $missingProcess.ExitCode -ne 1 -or (Test-Path -LiteralPath (Join-Path $missingBootstrap 'config.ini'))) {
+        throw 'The missing-bootstrap launch did not fail cleanly without creating config.ini.'
+    }
+    Write-Host 'PASS: missing bootstrap DLL shows a runtime error and exits without overwriting settings'
     if ($repeatError) { throw $repeatError }
 } finally {
     foreach ($process in $processes) {

@@ -85,6 +85,23 @@ public static class WinUiDesktopInput
         });
     }
 
+    public static void Drag(int fromX, int fromY, int toX, int toY, bool bypassSnap) {
+        if (!SetCursorPos(fromX, fromY)) throw new Win32Exception();
+        if (bypassSnap) Send(new[] { Key(17, 0, 0) });
+        try {
+            Send(new[] { new Input { Data = new InputData { Mouse = new Mouse { Flags = 2 } } } });
+            Thread.Sleep(45);
+            for (int i = 1; i <= 8; i++) {
+                if (!SetCursorPos(fromX + (toX - fromX) * i / 8, fromY + (toY - fromY) * i / 8))
+                    throw new Win32Exception();
+                Thread.Sleep(35);
+            }
+        } finally {
+            Send(new[] { new Input { Data = new InputData { Mouse = new Mouse { Flags = 4 } } } });
+            if (bypassSnap) Send(new[] { Key(17, 0, 2) });
+        }
+    }
+
     public static int RegionPoint(IntPtr window, int clientX, int clientY) {
         IntPtr region = CreateRectRgn(0, 0, 0, 0);
         if (region == IntPtr.Zero) throw new Win32Exception();

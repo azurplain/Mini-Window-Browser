@@ -48,6 +48,9 @@ public:
     void ApplyPresetGeometry(const RECT& normalRect, bool maximized);
     void UpdateNormalRectFromWindow();
     void OnImmersionTimer();
+#ifdef XIAOCHUANG_SMOKE_TEST
+    void SetSmokeCursorVisibility(int value) { smokeCursorVisibility_ = value; }
+#endif
     void ReassertTopmost() const;
     void SnapMovingRect(RECT* movingRect, bool controlHeld) const;
     void RefreshVisualState();
@@ -82,6 +85,9 @@ private:
     bool hoverCandidate_ = false;
     bool hoverApplied_ = false;
     ULONGLONG hoverCandidateSince_ = 0;
+#ifdef XIAOCHUANG_SMOKE_TEST
+    int smokeCursorVisibility_ = -1;
+#endif
 };
 
 } // namespace xiaochuang

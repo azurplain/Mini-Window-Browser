@@ -908,6 +908,13 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         if (settingsWindow_) ShowWindow(settingsWindow_, SW_HIDE);
         RestoreFromUserAction();
         return webViewController_ ? webViewController_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) : E_FAIL;
+    case WM_APP + 76: {
+        CURSORINFO cursor{sizeof(cursor)};
+        return GetCursorInfo(&cursor) ? static_cast<LRESULT>(cursor.flags) : -1;
+    }
+    case WM_APP + 77:
+        windowModes_.SetSmokeCursorVisibility(wParam == 2 ? -1 : (wParam ? 1 : 0));
+        return 0;
 #endif
     case WM_CLOSE:
         DestroyWindow(window);

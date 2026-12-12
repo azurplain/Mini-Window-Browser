@@ -261,8 +261,11 @@ void WindowModeController::OnImmersionTimer() {
     }
 
     CURSORINFO cursorInfo{sizeof(cursorInfo)};
-    const bool cursorVisible = GetCursorInfo(&cursorInfo) &&
+    bool cursorVisible = GetCursorInfo(&cursorInfo) &&
         (cursorInfo.flags & CURSOR_SHOWING) != 0;
+#ifdef XIAOCHUANG_SMOKE_TEST
+    if (smokeCursorVisibility_ >= 0) cursorVisible = smokeCursorVisibility_ != 0;
+#endif
     RECT windowRect{};
     GetWindowRect(window_, &windowRect);
     const bool candidate = cursorVisible && PtInRect(&windowRect, cursor) != FALSE;

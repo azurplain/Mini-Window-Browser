@@ -28,6 +28,8 @@ public static class WinUiDesktopInput
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")]
+    private static extern int ShowCursor(bool show);
+    [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
     [StructLayout(LayoutKind.Sequential)]
     private struct Point { public int X, Y; }
@@ -188,6 +190,21 @@ public static class WinUiDesktopInput
             thread.Start();
             if (!shown.WaitOne(5000)) throw new TimeoutException("Click target did not appear.");
             if (failure != null) throw new InvalidOperationException("Click target failed.", failure);
+        }
+
+        public void TryShowCursor() {
+            form.Invoke(new Action(() => {
+                form.Cursor = Cursors.Arrow;
+                Cursor.Current = Cursors.Arrow;
+                // This only touches the disposable test window's UI thread.
+                int count = 0;
+                for (; count < 8; count++) {
+                    if (ShowCursor(true) >= 0) { count++; break; }
+                }
+                form.FormClosed += delegate {
+                    for (int i = 0; i < count; i++) ShowCursor(false);
+                };
+            }));
         }
 
         public IntPtr Handle { get; private set; }

@@ -32,6 +32,11 @@ public static class WinUiSmokeNative {
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam,
         IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+    public static int ReadCursorFlags(IntPtr window) {
+        UIntPtr result;
+        return SendMessageTimeout(window, 0x804C, UIntPtr.Zero, IntPtr.Zero, 2, 1000, out result)
+            == IntPtr.Zero ? -1 : unchecked((int)result.ToUInt64());
+    }
     public static bool IsTypingGuardActive(IntPtr window) {
         UIntPtr result;
         return SendMessageTimeout(window, 0x8045, UIntPtr.Zero, IntPtr.Zero, 2, 1000, out result)

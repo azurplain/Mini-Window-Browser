@@ -45,6 +45,7 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
         $normal.Right - $normal.Left, $normal.Bottom - $normal.Top)
     $entered = $false
     $restored = $false
+    $cursorOverride = $false
     try {
         [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 400
@@ -92,7 +93,25 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
         $centerY = [int](($immersed.Top + $immersed.Bottom) / 2)
         [void][WinUiDesktopInput]::SetCursorPos($centerX, $centerY)
         if ($autoHide) {
-            Wait-Check 'hover makes the layered window fully transparent' { [WinUiDesktopInput]::Alpha($hwnd) -eq 0 }
+            $sink.TryShowCursor()
+            [void][WinUiDesktopInput]::SetCursorPos(($centerX + 1), $centerY)
+            Start-Sleep -Milliseconds 250
+            $flags = [WinUiSmokeNative]::ReadCursorFlags($hwnd)
+            if ($flags -lt 0) { throw 'The running app could not read CURSORINFO.' }
+            if (($flags -band 1) -eq 0) {
+                # The app's documented policy requires a visible cursor.
+                # Validate the rest of the live path without pretending the
+                # hosted desktop supplied the visibility condition.
+                Write-Warning "The runner suppresses the cursor (CURSORINFO flags=$flags); use the smoke-only visibility probe for auto-hide."
+                Send-WindowMessage $hwnd 0x804D 1
+                $cursorOverride = $true
+            }
+            try {
+                Wait-Check 'visible hover makes the layered window fully transparent' { [WinUiDesktopInput]::Alpha($hwnd) -eq 0 }
+            } catch {
+                throw ("{0}; flags={1}; alpha={2}; smoke_override={3}" -f $_.Exception.Message,
+                    [WinUiSmokeNative]::ReadCursorFlags($hwnd), [WinUiDesktopInput]::Alpha($hwnd), $cursorOverride)
+            }
         } else {
             $cx = $centerX - $immersed.Left
             $cy = $centerY - $immersed.Top
@@ -153,8 +172,10 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             $box = Get-Control $hwnd 'Browser.Address'
             $box -and -not $box.Current.IsOffscreen
         }
-        Write-Host "PASS: real keyboard, clipping/opacity, mouse pass-through and toolbar restoration ($mode)"
+        $probeNote = if ($cursorOverride) { ', smoke-only cursor visibility' } else { '' }
+        Write-Host "PASS: real keyboard, clipping/opacity, mouse pass-through and toolbar restoration ($mode$probeNote)"
     } finally {
+        if ($cursorOverride) { Send-WindowMessage $hwnd 0x804D 2 }
         if ($entered -and -not $restored) {
             # Restore only after a failed check, so independent smoke cases can
             # still run. The original failure remains visible and fails CI.

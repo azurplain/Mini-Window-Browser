@@ -413,47 +413,61 @@ void TestWindowGeometryHelpers() {
     Check(borderedHeightDriven.right == 870,
           L"全屏拖动上下边缘时按内容区反算宽度并加回边框");
     const RECT topSnappedImmersion = CalculateImmersionRect(
-        RECT{0, 0, 1000, 668}, monitor, 68, 0, 20);
+        RECT{0, 0, 1000, 668}, monitor, 68, 0);
     Check(topSnappedImmersion.left == 0 && topSnappedImmersion.top == 0 &&
           topSnappedImmersion.right == 1000 && topSnappedImmersion.bottom == 600,
           L"顶部吸附窗口进入沉浸后内容贴紧显示器顶部");
     const RECT floatingImmersion = CalculateImmersionRect(
-        RECT{100, 100, 1100, 768}, monitor, 68, 0, 20);
+        RECT{100, 100, 1100, 768}, monitor, 68, 0);
     Check(floatingImmersion.top == 168 && floatingImmersion.bottom == 768,
           L"普通位置进入沉浸仍保持网页内容的屏幕位置");
     const RECT borderedImmersion = CalculateImmersionRect(
-        RECT{100, 100, 1100, 768}, monitor, 68, 7, 20);
+        RECT{100, 100, 1100, 768}, monitor, 68, 7);
     Check(borderedImmersion.left == 107 && borderedImmersion.top == 168 &&
           borderedImmersion.right == 1093 && borderedImmersion.bottom == 761,
           L"沉浸窗口取普通模式内容矩形，切换时不改变网页视口");
     const RECT borderedTopSnapped = CalculateImmersionRect(
-        RECT{0, 0, 1000, 668}, monitor, 68, 7, 20);
+        RECT{0, 0, 1000, 668}, monitor, 68, 7);
     Check(borderedTopSnapped.left == 0 && borderedTopSnapped.top == 0 &&
           borderedTopSnapped.right == 986 && borderedTopSnapped.bottom == 593,
           L"顶部和左侧同时吸附时沉浸内容贴紧两个物理屏幕边缘");
     const RECT leftSnappedImmersion = CalculateImmersionRect(
-        RECT{0, 200, 1000, 868}, monitor, 68, 7, 20);
+        RECT{0, 200, 1000, 868}, monitor, 68, 7);
     Check(leftSnappedImmersion.left == 0 && leftSnappedImmersion.right == 986 &&
           leftSnappedImmersion.top == 268 && leftSnappedImmersion.bottom == 861,
           L"左边吸附进入沉浸不暴露桌面，网页视口大小不变");
     const RECT rightSnappedImmersion = CalculateImmersionRect(
-        RECT{920, 200, 1920, 868}, monitor, 68, 7, 20);
+        RECT{920, 200, 1920, 868}, monitor, 68, 7);
     Check(rightSnappedImmersion.left == 934 && rightSnappedImmersion.right == 1920 &&
           rightSnappedImmersion.top == 268 && rightSnappedImmersion.bottom == 861,
           L"右边吸附进入沉浸不暴露桌面，网页视口大小不变");
     const RECT bottomSnappedImmersion = CalculateImmersionRect(
-        RECT{100, 412, 1100, 1080}, monitor, 68, 7, 20);
+        RECT{100, 412, 1100, 1080}, monitor, 68, 7);
     Check(bottomSnappedImmersion.left == 107 && bottomSnappedImmersion.right == 1093 &&
           bottomSnappedImmersion.top == 487 && bottomSnappedImmersion.bottom == 1080,
           L"底边吸附进入沉浸保持物理屏幕底部贴边");
     const RECT bottomLeftImmersion = CalculateImmersionRect(
-        RECT{0, 412, 1000, 1080}, monitor, 68, 7, 20);
+        RECT{0, 412, 1000, 1080}, monitor, 68, 7);
     Check(bottomLeftImmersion.left == 0 && bottomLeftImmersion.right == 986 &&
           bottomLeftImmersion.top == 487 && bottomLeftImmersion.bottom == 1080,
           L"左下角同时吸附进入沉浸保持两个边缘贴合");
+    const RECT floatingNearLeft = CalculateImmersionRect(
+        RECT{5, 200, 1005, 868}, monitor, 68, 7);
+    Check(floatingNearLeft.left == 12 && floatingNearLeft.right == 998,
+          L"Ctrl 留在左边缘附近的窗口不应在进入沉浸时被吸附");
+    const RECT floatingNearBottomRight = CalculateImmersionRect(
+        RECT{915, 407, 1915, 1075}, monitor, 68, 7);
+    Check(floatingNearBottomRight.left == 922 && floatingNearBottomRight.right == 1908 &&
+          floatingNearBottomRight.top == 475 && floatingNearBottomRight.bottom == 1068,
+          L"靠近右下边缘的浮动窗口进入沉浸不改变内容位置");
+    const RECT dockLeftFloatBottom = CalculateImmersionRect(
+        RECT{0, 407, 1000, 1075}, monitor, 68, 7);
+    Check(dockLeftFloatBottom.left == 0 && dockLeftFloatBottom.top == 475 &&
+          dockLeftFloatBottom.bottom == 1068,
+          L"左侧已贴边且底部有间隙时只保持左侧贴边");
     const RECT negativeMonitor{-1920, 0, 0, 1080};
     const RECT negativeMonitorImmersion = CalculateImmersionRect(
-        RECT{-1000, 412, 0, 1080}, negativeMonitor, 68, 7, 20);
+        RECT{-1000, 412, 0, 1080}, negativeMonitor, 68, 7);
     Check(negativeMonitorImmersion.left == -986 && negativeMonitorImmersion.right == 0 &&
           negativeMonitorImmersion.top == 487 && negativeMonitorImmersion.bottom == 1080,
           L"负 X 坐标副屏右下角吸附不错误移动到主屏");

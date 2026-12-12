@@ -304,7 +304,7 @@ bool IsSupportedWebNavigationUrl(std::wstring url) {
 }
 
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
-                            int chromeHeight, int contentBorder, int snapThreshold) {
+                            int chromeHeight, int contentBorder) {
     chromeHeight = std::max(0, chromeHeight);
     contentBorder = std::max(0, contentBorder);
     // Immersion shows the page with no chrome and no draggable frame, so the
@@ -321,17 +321,12 @@ RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
     // normal window was snapped. Otherwise converting a frame into the content
     // rectangle visibly exposes the desktop along the physical monitor edge.
     // Use rcMonitor rather than rcWork: users may intentionally overlay taskbar.
-    const int tolerance = std::max(0, snapThreshold);
-    const int leftGap = std::abs(normalRect.left - monitorRect.left);
-    const int rightGap = std::abs(normalRect.right - monitorRect.right);
-    if (std::min(leftGap, rightGap) <= tolerance) {
-        left = leftGap <= rightGap ? monitorRect.left : monitorRect.right - width;
-    }
-    const int topGap = std::abs(normalRect.top - monitorRect.top);
-    const int bottomGap = std::abs(normalRect.bottom - monitorRect.bottom);
-    if (std::min(topGap, bottomGap) <= tolerance) {
-        top = topGap <= bottomGap ? monitorRect.top : monitorRect.bottom - height;
-    }
+    // Drag snapping already places the normal rect exactly on the edge.
+    // A small nonzero gap can be intentional (Ctrl); do not snap it again.
+    if (normalRect.left == monitorRect.left) left = monitorRect.left;
+    else if (normalRect.right == monitorRect.right) left = monitorRect.right - width;
+    if (normalRect.top == monitorRect.top) top = monitorRect.top;
+    else if (normalRect.bottom == monitorRect.bottom) top = monitorRect.bottom - height;
     return RECT{left, top, left + width, top + height};
 }
 

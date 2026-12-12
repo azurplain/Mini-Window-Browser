@@ -371,7 +371,7 @@ void WindowModeController::ApplyVisibleMode(WindowMode mode, bool restoreGeometr
                 ? contentBorder_ : 0;
             const RECT rect = CalculateImmersionRect(
                 preImmersionRect_, CurrentMonitorRect(false), chromeHeight_,
-                sourceBorder, settings_->snapThreshold);
+                sourceBorder);
             SetWindowPos(window_, HWND_TOPMOST, rect.left, rect.top,
                          rect.right - rect.left, rect.bottom - rect.top,
                          positionFlags);

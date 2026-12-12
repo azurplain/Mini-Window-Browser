@@ -101,7 +101,7 @@ RECT ConstrainAspectSizingRect(RECT proposedRect, UINT sizingEdge, int chromeHei
 // Immersion hides the chrome and the frame, so the returned window rect is the
 // normal-mode content rectangle: the viewport is not resized on the switch.
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,
-                            int chromeHeight, int contentBorder, int snapThreshold);
+                            int chromeHeight, int contentBorder);
 // Keep saved geometry within the physical monitor (not the taskbar work area).
 // Also used by the native window controller for restoring startup coordinates.
 RECT ClampWindowRectToArea(RECT rect, const RECT& area);

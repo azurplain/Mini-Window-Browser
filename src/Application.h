@@ -364,7 +364,7 @@ private:
     } presetControls_;
     int selectedPreset_ = -1;
 
-    HANDLE singleInstanceMutex_ = nullptr;
+    bool windowGeometryInitialized_ = false;
 };
 
 } // namespace xiaochuang

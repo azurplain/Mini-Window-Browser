@@ -9,6 +9,7 @@
 #include "../Resource.h"
 
 #include <WebView2EnvironmentOptions.h>
+#include <wil/resource.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -145,6 +146,22 @@ void ApplyThemeToWindowTree(HWND window, bool useDark) {
 } // namespace
 
 int Application::Run(HINSTANCE instance, int showCommand) {
+    // A second invocation only activates the existing Win32 window. It
+    // must not initialize WinUI or show a runtime error on that path.
+    const HANDLE instanceMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceName);
+    const DWORD instanceError = GetLastError();
+    if (!instanceMutex) {
+        ShowError(L"启动失败", L"无法检查小窗是否正在运行。", HRESULT_FROM_WIN32(instanceError));
+        return 1;
+    }
+    const wil::unique_handle instanceLock(instanceMutex);
+    if (instanceError == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindWindowW(kMainWindowClass, nullptr)) {
+            PostMessageW(existing, kShowExistingInstance, 0, 0);
+        }
+        return 0;
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {
@@ -193,15 +210,6 @@ int Application::Run(HINSTANCE instance, int showCommand) {
 
 bool Application::Initialize(HINSTANCE instance, int showCommand) {
     instance_ = instance;
-    singleInstanceMutex_ = CreateMutexW(nullptr, TRUE, kSingleInstanceName);
-    if (!singleInstanceMutex_) return false;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND existing = FindWindowW(kMainWindowClass, nullptr)) {
-            PostMessageW(existing, kShowExistingInstance, 0, 0);
-        }
-        return false;
-    }
-
     config_.Load(state_);
     logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
     logs_.Write("application.start",
@@ -264,6 +272,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
         state_.session.maximized, chromeHeight_, Scale(kResizeBorderDip),
         [this](bool visible) { ShowChrome(visible); },
         [this]() { LayoutMainControls(); });
+    windowGeometryInitialized_ = true;
     LogWindowState("window.restore.applied", "requested=" + RectLog(initial));
     hotkeysStarted_ = hotkeys_.Start(mainWindow_, &state_.hotkeys,
         [this](HotkeyAction action, HotkeyGesture gesture) { ExecuteMediaAction(action, gesture); });
@@ -301,7 +310,6 @@ void Application::Shutdown() {
     if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
     if (largeIcon_) { DestroyIcon(largeIcon_); largeIcon_ = nullptr; }
     if (smallIcon_) { DestroyIcon(smallIcon_); smallIcon_ = nullptr; }
-    if (singleInstanceMutex_) { CloseHandle(singleInstanceMutex_); singleInstanceMutex_ = nullptr; }
 }
 
 void Application::RegisterWindowClasses() {
@@ -3278,7 +3286,7 @@ void Application::ToggleMaximizedLogged(const char* reason) {
 }
 
 void Application::SaveConfiguration() {
-    if (!mainWindow_ || shuttingDown_) return;
+    if (!mainWindow_ || shuttingDown_ || !windowGeometryInitialized_) return;
     windowModes_.UpdateNormalRectFromWindow();
     state_.session.normalRect = windowModes_.NormalRect();
     state_.session.maximized = windowModes_.IsSeamlessMaximized();

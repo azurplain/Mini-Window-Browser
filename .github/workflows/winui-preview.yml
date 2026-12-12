@@ -1,0 +1,107 @@
+name: Build WinUI 3 preview
+on:
+  push:
+    branches:
+      - feature/v1.5-winui3
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Avoid overlapping validations for the same release branch/ref.
+concurrency:
+  group: winui-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-winui-preview:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - uses: NuGet/setup-nuget@v2
+      - name: Restore native NuGet dependencies
+        shell: pwsh
+        run: |
+          nuget install packages.config -OutputDirectory packages -NonInteractive
+      - name: Parse smoke-test PowerShell script
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile('tests/WindowSmoke.ps1', [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors -join [Environment]::NewLine) }
+      - name: Build x64 release and core tests
+        shell: pwsh
+        run: |
+          msbuild '小窗.slnx' /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:SmokeTestAsInvoker=false /m /v:minimal /nologo
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          & './x64/Release/XiaoChuang.Tests.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Core tests failed' }
+      - name: Package WinUI preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fileVersion = (Get-Item 'x64/Release/XiaoChuang.exe').VersionInfo.FileVersion
+          if ($fileVersion -ne '1.5.0.0') { throw "Expected 1.5.0.0 EXE resource, got $fileVersion" }
+          $root = 'Mini-Window-Browser-v1.5.0-winui-preview.1-x64'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          Copy-Item 'x64/Release/XiaoChuang.exe' $root
+          $loader = Get-ChildItem -Path 'x64/Release','packages/Microsoft.Web.WebView2.1.0.4078.44' -Filter WebView2Loader.dll -Recurse -File | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (-not $loader) { throw 'Missing x64 WebView2Loader.dll' }
+          Copy-Item $loader.FullName $root
+          $bootstrap = Get-ChildItem -Path 'x64/Release' -Filter Microsoft.WindowsAppRuntime.Bootstrap.dll -File | Select-Object -First 1
+          if (-not $bootstrap) {
+            $bootstrap = Get-ChildItem -Path 'packages/Microsoft.WindowsAppSDK.1.7.250606001' -Filter Microsoft.WindowsAppRuntime.Bootstrap.dll -Recurse -File | Where-Object { $_.FullName -match '(?i)[/\\](x64|win-x64)[/\\]' } | Select-Object -First 1
+          }
+          if (-not $bootstrap) { throw 'Missing x64 Windows App Runtime bootstrap DLL' }
+          Copy-Item $bootstrap.FullName $root
+          @'
+          WinUI 3 体验版（x64）
+          如果启动时报告 Windows App Runtime 未就绪，请下载安装 Windows App SDK 1.7 对应的 x64 Runtime（建议最新 1.7 补丁版本）：
+          https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads-archive
+          不会自动下载或安装运行库。ZIP 中的 Bootstrap.dll 只是检测/初始化运行库所需的引导组件。
+          保留正式版与 test.3，解压到独立目录体验。
+          '@ | Set-Content (Join-Path $root 'WinUI-运行库说明.txt') -Encoding utf8
+          $sdkRoot = 'packages/Microsoft.WindowsAppSDK.1.7.250606001'
+          $sdkLicense = Get-ChildItem -Path $sdkRoot -File | Where-Object { $_.Name -match '(?i)^license(\.|$)' } | Select-Object -First 1
+          $sdkNotice = Get-ChildItem -Path $sdkRoot -File | Where-Object { $_.Name -match '(?i)notice' } | Select-Object -First 1
+          Copy-Item '用户手册.md' (Join-Path $root 'README-使用说明.md')
+          # Keep developer smoke-test records and changelogs in GitHub; the ZIP
+          # should contain only files ordinary users actually need.
+          Copy-Item '开启鼠标穿透和隐藏标题栏按0.txt' $root
+          Copy-Item '小窗吸附后按住Ctrl拖动.txt' $root
+          Copy-Item '长时间白屏时右键标签页重载.txt' $root
+          Copy-Item 'LICENSE.txt' $root
+          Copy-Item 'THIRD_PARTY_NOTICES.txt' $root
+          New-Item -ItemType Directory -Path (Join-Path $root 'licenses') | Out-Null
+          if ($sdkLicense) { Copy-Item $sdkLicense.FullName (Join-Path $root 'licenses/WindowsAppSDK-LICENSE.txt') }
+          if ($sdkNotice) { Copy-Item $sdkNotice.FullName (Join-Path $root 'licenses/WindowsAppSDK-NOTICE.txt') }
+          Copy-Item 'packages/Microsoft.Web.WebView2.1.0.4078.44/LICENSE.txt' (Join-Path $root 'licenses/WebView2-SDK-LICENSE.txt')
+          Copy-Item 'packages/Microsoft.Web.WebView2.1.0.4078.44/NOTICE.txt' (Join-Path $root 'licenses/WebView2-SDK-NOTICE.txt')
+          Copy-Item 'packages/Microsoft.Windows.ImplementationLibrary.1.0.250325.1/LICENSE' (Join-Path $root 'licenses/WIL-LICENSE.txt')
+          Copy-Item 'packages/Microsoft.Windows.ImplementationLibrary.1.0.250325.1/ThirdPartyNotices.txt' (Join-Path $root 'licenses/WIL-ThirdPartyNotices.txt')
+          foreach ($hintName in @(
+            '开启鼠标穿透和隐藏标题栏按0.txt',
+            '小窗吸附后按住Ctrl拖动.txt',
+            '长时间白屏时右键标签页重载.txt')) {
+            $hint = Get-Item (Join-Path $root $hintName)
+            if ($hint.Length -ne 0) { throw "Reminder must be empty: $hintName" }
+          }
+          $expected = @(
+            'XiaoChuang.exe', 'WebView2Loader.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll', 'WinUI-运行库说明.txt', 'README-使用说明.md',
+            '开启鼠标穿透和隐藏标题栏按0.txt', '小窗吸附后按住Ctrl拖动.txt',
+            '长时间白屏时右键标签页重载.txt',
+            'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt', 'licenses')
+          $actual = @(Get-ChildItem -LiteralPath $root | Select-Object -ExpandProperty Name)
+          $unexpected = @($actual | Where-Object { $_ -notin $expected })
+          if ($unexpected.Count -gt 0 -or $actual.Count -ne $expected.Count) {
+            throw "Unexpected package contents: $($actual -join ', ')"
+          }
+          Compress-Archive -Path $root -DestinationPath "$root.zip"
+          Get-FileHash "$root.zip" -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mini-Window-Browser-v1.5.0-winui-preview.1-x64
+          path: Mini-Window-Browser-v1.5.0-winui-preview.1-x64.zip
+          if-no-files-found: error

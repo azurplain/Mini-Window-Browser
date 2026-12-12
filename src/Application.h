@@ -7,6 +7,7 @@
 #include "LogStore.h"
 #include "ThemeManager.h"
 #include "WindowModeController.h"
+#include "WinUiHost.h"
 #include "WebViewZoom.h"
 
 #include <WebView2.h>
@@ -89,6 +90,7 @@ private:
     static constexpr UINT kShowExistingInstance = WM_APP + 63;
     static constexpr UINT kDeferredNewTabMessage = WM_APP + 67;
     static constexpr UINT kRecreateWebViewMessage = WM_APP + 68;
+    static constexpr UINT kModernTabActionMessage = WM_APP + 90;
 #ifdef XIAOCHUANG_SMOKE_TEST
     static constexpr UINT kSetWebTypingSmokeMessage = WM_APP + 64;
     static constexpr UINT kSetWebFullscreenSmokeMessage = WM_APP + 65;
@@ -122,6 +124,7 @@ private:
     void CreateMainControls();
     void LayoutMainControls();
     void ShowChrome(bool visible);
+    void SyncModernTabs();
     void ApplyThemeToAllWindows();
     int Scale(int value) const;
     void UpdateDpi(UINT dpi);
@@ -184,6 +187,7 @@ private:
 
     void ShowSettingsWindow();
     void CreateSettingsControls(HWND window);
+    bool AttachModernSettings(HWND window);
     void ReadSettingsControls();
     void RefreshSettingsControls();
     void RefreshOpacityControls();
@@ -278,6 +282,13 @@ private:
     HotkeyManager hotkeys_;
     InputGuard inputGuard_;
     WindowModeController windowModes_;
+    WinUiHost modernUi_;
+    bool chromeVisible_ = true;
+    bool modernSettings_ = false;
+    bool modernBookmarks_ = false;
+    bool modernPresets_ = false;
+    int toolbarDragLeft_ = 0;
+    int toolbarDragRight_ = 0;
 
     wil::com_ptr<ICoreWebView2Environment> webViewEnvironment_;
     wil::com_ptr<ICoreWebView2Controller> webViewController_;

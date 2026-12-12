@@ -258,6 +258,7 @@ TabTitle0=Startup
         (Get-Content -LiteralPath $ini -Raw) -match '(?m)^AutoPause=0\r?$'
     }
     Write-Host 'PASS: visible settings toggle persisted its new value'
+    if ($DesktopInput) { Test-DesktopSettingsScroll $settingsWindow }
     Send-WindowMessage $settingsWindow 0x0010 0 # WM_CLOSE
     Wait-Check 'settings window closes' { -not [WinUiSmokeNative]::IsWindowVisible($settingsWindow) }
     Write-Host 'PASS: settings host showed and hid'

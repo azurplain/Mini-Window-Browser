@@ -102,6 +102,13 @@ public static class WinUiDesktopInput
         }
     }
 
+    public static void Wheel(int x, int y, int delta) {
+        if (!SetCursorPos(x, y)) throw new Win32Exception();
+        Send(new[] { new Input { Data = new InputData {
+            Mouse = new Mouse { Flags = 0x800, Data = unchecked((uint)delta) }
+        } } });
+    }
+
     public static int RegionPoint(IntPtr window, int clientX, int clientY) {
         IntPtr region = CreateRectRgn(0, 0, 0, 0);
         if (region == IntPtr.Zero) throw new Win32Exception();

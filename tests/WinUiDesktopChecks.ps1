@@ -201,3 +201,35 @@ function Test-DesktopSoak($process, [int]$seconds, [string]$fixture) {
         $watch.Elapsed.TotalSeconds, $count, $peakMiB,
         ($process.TotalProcessorTime.TotalMilliseconds - $baselineCpu))
 }
+
+function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
+    # Resize an idle disposable settings window so that the long Web/video
+    # page has to scroll even on a large CI work area.
+    if (-not [WinUiSmokeNative]::SetWindowPos($hwnd, [IntPtr]::Zero,
+        0, 0, 620, 430, 0x16)) { throw 'Unable to size the settings window.' }
+    [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
+    $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    # "Web and video" in the application's Chinese settings sidebar.
+    $label = -join ([char[]](0x7f51,0x9875,0x4e0e,0x89c6,0x9891))
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $label)
+    Wait-Check 'long settings page can be reached from the sidebar' {
+        $menuItem = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+        $menuItem -and -not $menuItem.Current.IsOffscreen
+    }
+    $menuItem = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+    $item = $menuItem.Current.BoundingRectangle
+    [WinUiDesktopInput]::Click([int]($item.Left + $item.Width / 2), [int]($item.Top + $item.Height / 2))
+    Wait-Check 'sidebar click switched settings pages' { Get-Control $hwnd 'Settings.2020' }
+    $element = Get-Control $hwnd 'Settings.ScrollSurface'
+    $scroll = $element.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
+    if (-not $scroll.Current.VerticallyScrollable) { throw 'Long settings page does not have a scroll range.' }
+    $bounds = $element.Current.BoundingRectangle
+    $x = [int]($bounds.Left + $bounds.Width / 2)
+    $y = [int]($bounds.Top + $bounds.Height / 2)
+    [WinUiDesktopInput]::Wheel($x, $y, -480)
+    Wait-Check 'physical wheel scrolls WinUI settings content down' { $scroll.Current.VerticalScrollPercent -gt 5 }
+    [WinUiDesktopInput]::Wheel($x, $y, 480)
+    Wait-Check 'physical wheel returns WinUI settings content to top' { $scroll.Current.VerticalScrollPercent -lt 1 }
+    Write-Host 'PASS: actual mouse sidebar selection and bidirectional WinUI settings scrolling'
+}

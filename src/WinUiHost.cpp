@@ -616,6 +616,9 @@ bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool
         if (sidebar) GridColumn(layout,180,x::GridUnitType::Pixel);
         GridColumn(layout,1,x::GridUnitType::Star);
         c::ScrollViewer scroll;
+#ifdef XIAOCHUANG_SMOKE_TEST
+        x::Automation::AutomationProperties::SetAutomationId(scroll, L"Settings.ScrollSurface");
+#endif
         scroll.VerticalScrollBarVisibility(c::ScrollBarVisibility::Auto);
         scroll.HorizontalScrollMode(c::ScrollMode::Disabled);
         scroll.HorizontalScrollBarVisibility(c::ScrollBarVisibility::Disabled);

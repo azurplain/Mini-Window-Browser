@@ -922,7 +922,7 @@ void Application::DrawOwnerItem(const DRAWITEMSTRUCT& item) {
     const bool active = sectionNav && item.CtlID - SettingsNavigationBase == settingsActiveSection_;
     const COLORREF background = topChromeButton || sectionNav ? theme_.Palette().chrome :
         settingsButton ? theme_.Palette().surface : theme_.Palette().window;
-    theme_.DrawOwnerButton(item, text, false, item.CtlID == Close,
+    theme_.DrawOwnerButton(item, text, item.CtlID == Go, item.CtlID == Close,
                            background, subtle, active, glyph, sectionNav);
     if (oldFont) SelectObject(item.hDC, oldFont);
 }
@@ -2158,10 +2158,10 @@ void Application::CreateSettingsControls(HWND window) {
     settingsSections_.clear();
     auto heading = [&](const wchar_t* text) {
         if (!settingsSections_.empty()) {
-            settingsSections_.back().bottom = y - Scale(8);
+            settingsSections_.back().bottom = MulDiv(y - Scale(8), 96, static_cast<int>(dpi_));
             y += Scale(8);
         }
-        settingsSections_.push_back({text, y - Scale(8), 0, nullptr});
+        settingsSections_.push_back({text, MulDiv(y - Scale(8), 96, static_cast<int>(dpi_)), 0, nullptr});
         HWND label = CreateLabel(window, text);
         MoveWindow(label, left, y, Scale(640), Scale(28), FALSE);
         SetControlFont(label, titleFont_);
@@ -2352,8 +2352,8 @@ void Application::CreateSettingsControls(HWND window) {
     HWND restartNote = CreateLabel(window, L"渲染模式变更将在下次启动时生效。独占全屏游戏可能绕过 DWM，普通窗口无法覆盖。");
     MoveWindow(restartNote, left, y + Scale(44), Scale(650), Scale(48), FALSE);
     y += Scale(104);
-    settingsSections_.back().bottom = y;
-    settingsContentHeight_ = y + Scale(12);
+    settingsSections_.back().bottom = MulDiv(y, 96, static_cast<int>(dpi_));
+    settingsContentHeight_ = MulDiv(y + Scale(12), 96, static_cast<int>(dpi_));
 
     // Snapshot the original layout in DIPs. Controls remain direct children
     // so existing GetDlgItem, WM_COMMAND, keyboard capture and UIA still work.
@@ -2393,12 +2393,12 @@ void Application::LayoutSettingsContent(HWND window, int requestedScroll) {
     const int height = std::max(1L, client.bottom);
     // When the monitor is too narrow, fall back to the original single-column
     // settings list. A sidebar must never make settings inaccessible.
-    settingsSidebarWidth_ = width >= Scale(870) && height >= Scale(380) ? Scale(176) : 0;
+    settingsSidebarWidth_ = width >= Scale(830) && height >= Scale(380) ? Scale(176) : 0;
     const int contentWidth = width - settingsSidebarWidth_;
     const int layoutWidth = std::max(1, std::min(Scale(704), contentWidth));
     const int origin = settingsSidebarWidth_ + std::max(0, (contentWidth - layoutWidth) / 2);
-    const int maxScroll = std::max({0, settingsContentHeight_ - height,
-        settingsSections_.back().top - Scale(16)});
+    const int maxScroll = std::max({0, Scale(settingsContentHeight_) - height,
+        Scale(settingsSections_.back().top - 16)});
     settingsScrollPosition_ = std::clamp(requestedScroll, 0, maxScroll);
     SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
     info.nMin = 0;
@@ -2417,7 +2417,7 @@ void Application::LayoutSettingsContent(HWND window, int requestedScroll) {
     settingsActiveSection_ = 0;
     for (size_t i = 0; i < settingsSections_.size(); ++i) {
         auto& section = settingsSections_[i];
-        if (section.top <= settingsScrollPosition_ + Scale(20)) settingsActiveSection_ = i;
+        if (Scale(section.top) <= settingsScrollPosition_ + Scale(20)) settingsActiveSection_ = i;
         if (settingsSidebarWidth_ > 0) {
             SetWindowPos(section.navigation, nullptr, Scale(10), Scale(68 + static_cast<int>(i) * 40),
                 settingsSidebarWidth_ - Scale(20), Scale(36), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2441,9 +2441,9 @@ void Application::PaintSettingsWindow(HWND window) {
     const int origin = settingsSidebarWidth_ + std::max(0, (contentWidth - layoutWidth) / 2);
     for (const auto& section : settingsSections_) {
         RECT card{origin + MulDiv(12, layoutWidth, 704),
-            section.top - settingsScrollPosition_,
+            Scale(section.top) - settingsScrollPosition_,
             origin + layoutWidth - MulDiv(12, layoutWidth, 704),
-            section.bottom - settingsScrollPosition_};
+            Scale(section.bottom) - settingsScrollPosition_};
         if (card.bottom <= client.top || card.top >= client.bottom) continue;
         theme_.DrawCard(dc, card, theme_.Palette().window, dpi_);
     }
@@ -2699,7 +2699,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         if (id >= SettingsNavigationBase &&
             static_cast<size_t>(id - SettingsNavigationBase) < settingsSections_.size()) {
             CancelHotkeyCapture();
-            LayoutSettingsContent(window, settingsSections_[id - SettingsNavigationBase].top - Scale(16));
+            LayoutSettingsContent(window, Scale(settingsSections_[id - SettingsNavigationBase].top - 16));
             return 0;
         }
         if (id >= SettingsHotkeyBase && id < SettingsHotkeyBase + static_cast<int>(kHotkeyCount)) {

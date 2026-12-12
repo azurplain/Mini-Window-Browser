@@ -20,3 +20,10 @@ use a disposable copy of the executable and local HTML fixtures. The input
 probe never saves desktop images, and the soak numbers cover only the process
 named XiaoChuang, not WebView2 child processes. A passing VM run does not
 measure physical multi-monitor, mixed-DPI, GPU, or real website behavior.
+
+
+If the runner reports a suppressed system cursor, the test first verifies
+that the documented auto-hide policy preserves configured opacity. It then
+uses a smoke-build-only visibility input to exercise the live alpha,
+underlying click, and restoration paths. That fallback is reported explicitly
+and is not equivalent to hovering with a visible hardware pointer.

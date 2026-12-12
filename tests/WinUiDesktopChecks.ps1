@@ -102,6 +102,10 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
                 # The app's documented policy requires a visible cursor.
                 # Validate the rest of the live path without pretending the
                 # hosted desktop supplied the visibility condition.
+                Wait-Check 'a suppressed cursor leaves configured opacity unchanged' {
+                    [WinUiDesktopInput]::Alpha($hwnd) -eq 166
+                }
+                Write-Host 'PASS: suppressed cursor does not trigger auto-hide'
                 Write-Warning "The runner suppresses the cursor (CURSORINFO flags=$flags); use the smoke-only visibility probe for auto-hide."
                 Send-WindowMessage $hwnd 0x804D 1
                 $cursorOverride = $true
@@ -130,6 +134,16 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             Wait-Check 'circular hole catches up before the click' {
                 [WinUiDesktopInput]::RegionPoint($hwnd, $cx, $cy) -eq 0
             }
+        }
+        if ($autoHide -and [WinUiDesktopInput]::RootAt($centerX, $centerY) -ne $sink.Handle) {
+            # Entering auto-hide activates an unrelated runner window in some
+            # sessions. Raise only our two windows, with no activation, to
+            # guarantee browser -> click sink -> runner host order.
+            if (-not [WinUiSmokeNative]::SetWindowPos($sink.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13) -or
+                -not [WinUiSmokeNative]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
+                throw 'Could not stack the two owned test windows.'
+            }
+            Start-Sleep -Milliseconds 250
         }
         $hit = [WinUiDesktopInput]::RootAt($centerX, $centerY)
         if ($autoHide -and $hit -ne $sink.Handle) {

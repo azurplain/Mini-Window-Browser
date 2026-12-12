@@ -221,6 +221,7 @@ TabTitle0=Startup
     Wait-Check 'WinUI address and Go navigate to page A' { Is-Page $first 'WinUI smoke' }
     Write-Host 'PASS: address box focus, hotkey suppression and address navigation via UI Automation'
     $keyboardError = $null
+    $desktopErrors = @()
     if ($DesktopInput) {
         try {
             Assert-KeyboardNavigation $first $homeUri 'WinUI second tab'
@@ -258,7 +259,10 @@ TabTitle0=Startup
         (Get-Content -LiteralPath $ini -Raw) -match '(?m)^AutoPause=0\r?$'
     }
     Write-Host 'PASS: visible settings toggle persisted its new value'
-    if ($DesktopInput) { Test-DesktopSettingsScroll $settingsWindow }
+    if ($DesktopInput) {
+        try { Test-DesktopSettingsScroll $settingsWindow }
+        catch { $desktopErrors += $_.Exception.Message; Write-Warning $_.Exception.Message }
+    }
     Send-WindowMessage $settingsWindow 0x0010 0 # WM_CLOSE
     Wait-Check 'settings window closes' { -not [WinUiSmokeNative]::IsWindowVisible($settingsWindow) }
     Write-Host 'PASS: settings host showed and hid'
@@ -295,7 +299,10 @@ TabTitle0=Startup
         (Read-ProcessLog $restart) -match 'navigation\.completed generation=[2-9] .*success=1\b'
     }
     Write-Host 'PASS: rebuilt WebView2 controller navigated successfully'
-    if ($DesktopInput) { Test-DesktopImmersion $restart $false }
+    if ($DesktopInput) {
+        try { Test-DesktopImmersion $restart $false }
+        catch { $desktopErrors += $_.Exception.Message; Write-Warning $_.Exception.Message }
+    }
     $restart.Refresh()
     $window = $restart.MainWindowHandle
     $beforeCpu = $restart.TotalProcessorTime.TotalMilliseconds
@@ -319,7 +326,8 @@ TabTitle0=Startup
         $autoProcess = Start-Process -FilePath $exe -WorkingDirectory $stage -PassThru
         $processes += $autoProcess
         Wait-Ready $autoProcess
-        Test-DesktopImmersion $autoProcess $true
+        try { Test-DesktopImmersion $autoProcess $true }
+        catch { $desktopErrors += $_.Exception.Message; Write-Warning $_.Exception.Message }
         Close-Checked $autoProcess
     }
     # Simulate an incomplete portable package without changing the installed
@@ -343,7 +351,8 @@ TabTitle0=Startup
     }
     Write-Host 'PASS: missing bootstrap DLL shows a runtime error and exits without overwriting settings'
     if ($repeatError) { throw $repeatError }
-    if ($keyboardError) { throw $keyboardError }
+    if ($keyboardError) { $desktopErrors += $keyboardError }
+    if ($desktopErrors) { throw ($desktopErrors -join [Environment]::NewLine) }
 } finally {
     foreach ($process in $processes) {
         if (-not $process.HasExited) {

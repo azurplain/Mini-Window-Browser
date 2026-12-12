@@ -28,6 +28,18 @@ public static class WinUiDesktopInput
     private static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flag);
+
+    public static IntPtr RootAt(int x, int y) {
+        var hit = WindowFromPoint(new Point { X = x, Y = y });
+        return hit == IntPtr.Zero ? hit : GetAncestor(hit, 2);
+    }
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
@@ -155,7 +167,7 @@ public static class WinUiDesktopInput
                         panel.FormBorderStyle = FormBorderStyle.None;
                         panel.BackColor = Color.Magenta;
                         panel.Bounds = new Rectangle(x, y, width, height);
-                        panel.Shown += delegate { shown.Set(); };
+                        panel.Shown += delegate { Handle = panel.Handle; shown.Set(); };
                         panel.MouseDown += delegate { Interlocked.Increment(ref clicks); };
                         Application.Run(panel);
                     }
@@ -168,6 +180,7 @@ public static class WinUiDesktopInput
             if (failure != null) throw new InvalidOperationException("Click target failed.", failure);
         }
 
+        public IntPtr Handle { get; private set; }
         public int Clicks { get { return Interlocked.CompareExchange(ref clicks, 0, 0); } }
 
         public void Dispose() {

@@ -43,6 +43,8 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
     $normal = [WinUiDesktopInput]::Bounds($hwnd)
     $sink = [WinUiDesktopInput+ClickSink]::new($normal.Left, $normal.Top,
         $normal.Right - $normal.Left, $normal.Bottom - $normal.Top)
+    $entered = $false
+    $restored = $false
     try {
         [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 400
@@ -51,7 +53,17 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
         Wait-Check "global hotkey enters $mode" {
             (Read-ProcessLog $process) -match "window\.mode\.changed mode=$mode "
         }
+        $entered = $true
         $immersed = [WinUiDesktopInput]::Bounds($hwnd)
+        # Positive control: the former title row is now exposed and should
+        # deliver a click to the sink even if the covered case fails.
+        $controlX = $immersed.Left + 100
+        $controlY = [int](($normal.Top + $immersed.Top) / 2)
+        if ([WinUiDesktopInput]::RootAt($controlX, $controlY) -ne $sink.Handle) {
+            throw "Click target is not exposed at control point ($controlX,$controlY)."
+        }
+        [WinUiDesktopInput]::Click($controlX, $controlY)
+        Wait-Check 'control mouse click reached the exposed test window' { $sink.Clicks -ge 1 }
         $centerX = [int](($immersed.Left + $immersed.Right) / 2)
         $centerY = [int](($immersed.Top + $immersed.Bottom) / 2)
         [void][WinUiDesktopInput]::SetCursorPos($centerX, $centerY)
@@ -70,8 +82,28 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
                     [WinUiDesktopInput]::RegionPoint($hwnd, ($cx + 75), $cy) -eq 0
             }
         }
+        [void][WinUiDesktopInput]::SetCursorPos($centerX, $centerY)
+        if (-not $autoHide) {
+            Wait-Check 'circular hole catches up before the click' {
+                [WinUiDesktopInput]::RegionPoint($hwnd, $cx, $cy) -eq 0
+            }
+        }
+        $hit = [WinUiDesktopInput]::RootAt($centerX, $centerY)
+        $before = $sink.Clicks
         [WinUiDesktopInput]::Click($centerX, $centerY)
-        Wait-Check 'desktop mouse click reached the independent window underneath' { $sink.Clicks -eq 1 }
+        try {
+            Wait-Check 'desktop mouse click reached the independent window underneath' { $sink.Clicks -gt $before }
+        } catch {
+            throw ("{0}; hit_target={1}; sink={2}; browser={3}; clicks={4}/{5}; alpha={6}" -f
+                $_.Exception.Message, $hit, $sink.Handle, $hwnd, $before, $sink.Clicks, [WinUiDesktopInput]::Alpha($hwnd))
+        }
+        if (-not $autoHide) {
+            # Reproduce the original failure: move outside the previous hole
+            # and click immediately, before waiting for the next timer tick.
+            $before = $sink.Clicks
+            [WinUiDesktopInput]::Click(($centerX + 75), $centerY)
+            Wait-Check 'click still passes through immediately after cursor movement' { $sink.Clicks -gt $before }
+        }
         [void][WinUiDesktopInput]::SetCursorPos(($immersed.Left + 8), ($normal.Top + 10))
         if ($autoHide) {
             Wait-Check 'leaving restores the configured 65 percent opacity' { [WinUiDesktopInput]::Alpha($hwnd) -eq 166 }
@@ -88,12 +120,21 @@ function Test-DesktopImmersion($process, [bool]$autoHide) {
             @(((Read-ProcessLog $process) -split '\r?\n') |
                 Where-Object { $_ -match 'window\.mode\.changed mode=normal ' }).Count -gt $normalBefore
         }
+        $restored = $true
         Wait-Check 'address box is available after restoring chrome' {
             $box = Get-Control $hwnd 'Browser.Address'
             $box -and -not $box.Current.IsOffscreen
         }
         Write-Host "PASS: real keyboard, clipping/opacity, mouse pass-through and toolbar restoration ($mode)"
-    } finally { $sink.Dispose() }
+    } finally {
+        if ($entered -and -not $restored) {
+            # Restore only after a failed check, so independent smoke cases can
+            # still run. The original failure remains visible and fails CI.
+            Send-WindowMessage $hwnd 0x0312 101
+            Start-Sleep -Milliseconds 400
+        }
+        $sink.Dispose()
+    }
 }
 
 function Test-DesktopFrame($process) {

@@ -151,7 +151,17 @@ int Application::Run(HINSTANCE instance, int showCommand) {
         ShowError(L"启动失败", L"无法初始化 COM。", comResult);
         return 1;
     }
+    const HRESULT uiResult = modernUi_.Initialize();
+    if (FAILED(uiResult)) {
+        ShowError(L"WinUI 3 运行库未就绪",
+            L"请从微软官网下载并安装 x64 Windows App Runtime 1.7（1.7.3 或更高的 1.7 补丁版本），然后重新打开小窗。\n\nhttps://learn.microsoft.com/windows/apps/windows-app-sdk/downloads",
+            uiResult);
+        modernUi_.Shutdown();
+        if (SUCCEEDED(comResult)) CoUninitialize();
+        return 1;
+    }
     if (!Initialize(instance, showCommand)) {
+        modernUi_.Shutdown();
         if (SUCCEEDED(comResult)) CoUninitialize();
         return 1;
     }
@@ -163,17 +173,20 @@ int Application::Run(HINSTANCE instance, int showCommand) {
             (message.hwnd == settingsWindow_ || IsChild(settingsWindow_, message.hwnd))) {
             if (HandleHotkeyCaptureKey(static_cast<UINT>(message.wParam))) continue;
         }
+        if (modernUi_.PreTranslate(message)) continue;
         const auto dispatchDialog = [&message](HWND dialog) {
             return dialog && IsWindowVisible(dialog) &&
                 (message.hwnd == dialog || IsChild(dialog, message.hwnd)) &&
                 IsDialogMessageW(dialog, &message);
         };
-        if (dispatchDialog(settingsWindow_) || dispatchDialog(bookmarkWindow_) ||
-            dispatchDialog(presetWindow_)) continue;
+        if ((!modernSettings_ && dispatchDialog(settingsWindow_)) ||
+            (!modernBookmarks_ && dispatchDialog(bookmarkWindow_)) ||
+            (!modernPresets_ && dispatchDialog(presetWindow_))) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
     Shutdown();
+    modernUi_.Shutdown();
     if (SUCCEEDED(comResult)) CoUninitialize();
     return static_cast<int>(message.wParam);
 }
@@ -228,6 +241,24 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     }
     if (largeIcon_) SendMessageW(mainWindow_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon_));
     if (smallIcon_) SendMessageW(mainWindow_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
+
+    if (!modernUi_.AttachToolbar(mainWindow_, addressEdit_,
+        [this](int action, int index) {
+            PostMessageW(mainWindow_, kModernTabActionMessage,
+                static_cast<WPARAM>(action), static_cast<LPARAM>(index));
+        },
+        [this](int id) { PostMessageW(mainWindow_, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), 0); },
+        [this] { PostMessageW(mainWindow_, kMessageInputFocusChanged, 0, 0); })) {
+        logs_.Write("ui.winui.toolbar.failed");
+        ShowError(L"WinUI 3 初始化失败", L"无法创建新的工具栏。请检查 Windows App Runtime 版本。");
+        DestroyWindow(mainWindow_);
+        return false;
+    }
+    logs_.Write("ui.winui.toolbar.ready");
+    ShowChrome(true);
+    SyncModernTabs();
+    modernUi_.SyncAddress(CurrentUrl());
+    UpdateBookmarkStar();
 
     windowModes_.Initialize(mainWindow_, &state_.settings, state_.session.normalRect,
         state_.session.maximized, chromeHeight_, Scale(kResizeBorderDip),
@@ -340,7 +371,27 @@ void Application::LayoutMainControls() {
     RECT client{};
     GetClientRect(mainWindow_, &client);
     const int width = client.right;
-    const bool chromeVisible = IsWindowVisible(tabControl_) != FALSE;
+    const bool chromeVisible = chromeVisible_;
+    if (modernUi_.HasToolbar()) {
+        if (chromeVisible) {
+            const int edge = windowModes_.IsSeamlessMaximized() ? 0 : Scale(kResizeBorderDip);
+            const int cap = Scale(32);
+            const int captionStart = std::max(edge, width - 3 * cap);
+            const int dragReserve = std::min(Scale(70), std::max(Scale(12), (captionStart - edge) / 4));
+            const int tabRight = std::max(edge + 1, captionStart - dragReserve);
+            toolbarDragLeft_ = tabRight;
+            toolbarDragRight_ = captionStart;
+            MoveWindow(minimizeButton_, captionStart, edge, cap, std::max(1, tabRowHeight_ - edge), TRUE);
+            MoveWindow(maximizeButton_, captionStart + cap, edge, cap, std::max(1, tabRowHeight_ - edge), TRUE);
+            MoveWindow(closeButton_, captionStart + 2 * cap, edge, cap, std::max(1, tabRowHeight_ - edge), TRUE);
+            modernUi_.LayoutToolbar(
+                RECT{edge, edge, tabRight, tabRowHeight_},
+                RECT{edge, tabRowHeight_, std::max(edge + 1, width - edge), chromeHeight_});
+        }
+        ResizeWebView();
+        InvalidateRect(mainWindow_, nullptr, FALSE);
+        return;
+    }
     if (chromeVisible) {
         const int leftMargin = Scale(4);
         const int captionButtonWidth = Scale(36);
@@ -418,6 +469,16 @@ void Application::LayoutMainControls() {
 }
 
 void Application::ShowChrome(bool visible) {
+    chromeVisible_ = visible;
+    if (modernUi_.HasToolbar()) {
+        const HWND adapters[] = {addressEdit_, tabControl_, goButton_, addTabButton_,
+            starButton_, bookmarkButton_, presetButton_, settingsButton_};
+        for (HWND control : adapters) if (control) ShowWindow(control, SW_HIDE);
+        for (HWND control : {minimizeButton_, maximizeButton_, closeButton_})
+            if (control) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+        modernUi_.ShowToolbar(visible);
+        return;
+    }
     const HWND controls[] = {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
         maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
     for (HWND control : controls) {
@@ -430,8 +491,16 @@ void Application::ApplyThemeToAllWindows() {
     for (HWND window : windows) {
         if (!window || !IsWindow(window)) continue;
         theme_.ApplyWindowTheme(window);
-        ApplyThemeToWindowTree(window, theme_.IsDark());
+        if ((window == mainWindow_ && modernUi_.HasToolbar()) ||
+            (window == settingsWindow_ && modernSettings_) ||
+            (window == bookmarkWindow_ && modernBookmarks_) ||
+            (window == presetWindow_ && modernPresets_)) {
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+        } else {
+            ApplyThemeToWindowTree(window, theme_.IsDark());
+        }
     }
+    modernUi_.SetTheme(state_.settings.themeMode);
     windowModes_.RefreshFrameAppearance();
 }
 
@@ -441,8 +510,9 @@ int Application::Scale(int value) const {
 
 void Application::UpdateDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
-    tabRowHeight_ = Scale(32);
-    navigationRowHeight_ = Scale(36);
+    // WinUI's standard interactive controls need a little more vertical space.
+    tabRowHeight_ = Scale(48);
+    navigationRowHeight_ = Scale(42);
     chromeHeight_ = tabRowHeight_ + navigationRowHeight_;
     if (uiFont_) DeleteObject(uiFont_);
     if (titleFont_) DeleteObject(titleFont_);
@@ -670,6 +740,16 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case kMessageInputGuardResult:
         inputGuard_.HandleAsyncResult(lParam);
         return 0;
+    case kModernTabActionMessage:
+        switch (static_cast<int>(wParam)) {
+        case 0: SwitchTab(static_cast<int>(lParam)); break;
+        case 1: CloseTab(static_cast<int>(lParam)); break;
+        case 2: CloseOtherTabs(static_cast<int>(lParam)); break;
+        case 3: CloseAllTabs(); break;
+        case 4: RequestWebViewRecovery(); break;
+        default: break;
+        }
+        return 0;
     case kCloseTabMessage:
         CloseTab(static_cast<int>(wParam));
         return 0;
@@ -841,11 +921,12 @@ void Application::PaintMainWindow() {
     RECT client{};
     GetClientRect(mainWindow_, &client);
     theme_.FillBackground(dc, client, theme_.Palette().window);
-    if (IsWindowVisible(tabControl_)) {
+    if (chromeVisible_) {
         RECT chrome{0, 0, client.right, chromeHeight_};
         theme_.FillBackground(dc, chrome, theme_.Palette().chrome);
         RECT navigation{0, tabRowHeight_, client.right, chromeHeight_};
         theme_.FillBackground(dc, navigation, theme_.Palette().window);
+        if (!modernUi_.HasToolbar()) {
         RECT addressRect{};
         GetWindowRect(addressEdit_, &addressRect);
         MapWindowPoints(nullptr, mainWindow_, reinterpret_cast<POINT*>(&addressRect), 2);
@@ -858,6 +939,7 @@ void Application::PaintMainWindow() {
         SelectObject(dc, oldBrush);
         SelectObject(dc, addressOldPen);
         DeleteObject(addressPen);
+        }
         HPEN pen = CreatePen(PS_SOLID, 1, theme_.Palette().border);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         MoveToEx(dc, 0, chromeHeight_ - 1, nullptr);
@@ -928,6 +1010,12 @@ LRESULT Application::HitTest(LPARAM lParam) const {
     const LRESULT resize = ResizeHitTest(point);
     if (resize != HTCLIENT) return resize;
     if (point.y < tabRowHeight_) {
+        if (modernUi_.HasToolbar()) {
+            if (point.x >= toolbarDragLeft_ && point.x < toolbarDragRight_)
+                return (!windowModes_.IsSeamlessMaximized() || state_.settings.maximizedTopDragEnabled)
+                    ? HTCAPTION : HTCLIENT;
+            return HTCLIENT;
+        }
         RECT tabs{};
         RECT addButton{};
         GetWindowRect(tabControl_, &tabs);
@@ -1314,7 +1402,7 @@ void Application::ResizeWebView() {
     if (!webViewController_ || !mainWindow_) return;
     RECT bounds{};
     GetClientRect(mainWindow_, &bounds);
-    bounds.top = IsWindowVisible(tabControl_) ? chromeHeight_ : 0;
+    bounds.top = chromeVisible_ ? chromeHeight_ : 0;
     // The WebView2 host is a child HWND that answers WM_NCHITTEST with HTCLIENT
     // for every pixel it owns, so the frame only receives the mouse over the
     // pixels the WebView does not cover. Leaving the resize border to the frame
@@ -1615,6 +1703,8 @@ void Application::SwitchTab(int index) {
     TabCtrl_SetCurSel(tabControl_, index);
     const TabData& tab = state_.tabs[static_cast<size_t>(index)];
     SetWindowTextW(addressEdit_, tab.url.c_str());
+    modernUi_.SyncAddress(tab.url);
+    SyncModernTabs();
     UpdateBookmarkStar();
     if (webViewReady_) {
         NavigateTo(tab.url, true);
@@ -1635,6 +1725,7 @@ void Application::UpdateCurrentTabTitle(const std::wstring& title) {
     std::wstring display = FormatTabTitle(resolvedTitle);
     item.pszText = display.data();
     TabCtrl_SetItem(tabControl_, state_.currentTabIndex, &item);
+    SyncModernTabs();
     SetWindowTextW(mainWindow_, (resolvedTitle + L" - 小窗浏览器").c_str());
 }
 
@@ -1643,6 +1734,7 @@ void Application::UpdateCurrentTabUrl(const std::wstring& url) {
         state_.currentTabIndex >= static_cast<int>(state_.tabs.size())) return;
     state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url = url;
     SetWindowTextW(addressEdit_, url.c_str());
+    modernUi_.SyncAddress(url);
     UpdateBookmarkStar();
 }
 
@@ -1661,7 +1753,12 @@ void Application::RebuildTabControl() {
             static_cast<int>(state_.tabs.size()) - 1);
         TabCtrl_SetCurSel(tabControl_, state_.currentTabIndex);
     }
+    SyncModernTabs();
     LayoutMainControls();
+}
+
+void Application::SyncModernTabs() {
+    modernUi_.SyncTabs(state_.tabs, state_.currentTabIndex);
 }
 
 std::wstring Application::SuggestedTitleForUrl(const std::wstring& url) const {
@@ -1758,6 +1855,7 @@ void Application::UpdateBookmarkStar() {
     const bool exists = std::any_of(state_.bookmarks.begin(), state_.bookmarks.end(),
         [&](const Bookmark& bookmark) { return NormalizeComparableUrl(bookmark.url) == target; });
     SetWindowTextW(starButton_, exists ? L"★" : L"☆");
+    modernUi_.SyncStar(exists);
     InvalidateRect(starButton_, nullptr, TRUE);
 }
 
@@ -2027,7 +2125,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.4");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -2105,10 +2203,15 @@ void Application::ShowSettingsWindow() {
     if (windowModes_.IsHidden()) SetHidden(false);
     if (!settingsWindow_) {
         settingsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kSettingsWindowClass,
-            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
-            CW_USEDEFAULT, CW_USEDEFAULT, Scale(720), Scale(700), mainWindow_, nullptr, instance_, this);
+            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
+            CW_USEDEFAULT, CW_USEDEFAULT, Scale(900), Scale(720), mainWindow_, nullptr, instance_, this);
         if (!settingsWindow_) return;
-        CenterOwnedWindow(settingsWindow_, Scale(720), Scale(700));
+        if (!modernSettings_) {
+            DestroyWindow(settingsWindow_);
+            ShowError(L"设置界面初始化失败", L"WinUI 3 设置窗口未能创建。");
+            return;
+        }
+        CenterOwnedWindow(settingsWindow_, Scale(900), Scale(720));
     }
     RefreshSettingsControls();
     ShowWindow(settingsWindow_, SW_SHOWNORMAL);
@@ -2319,6 +2422,63 @@ void Application::CreateSettingsControls(HWND window) {
     SetScrollInfo(window, SB_VERT, &info, TRUE);
 }
 
+
+bool Application::AttachModernSettings(HWND window) {
+    using K = UiFieldKind;
+    std::vector<UiGroup> groups{
+        {L"常规", {
+            {SettingsHome,K::Text,L"主页地址",L"新建标签页与默认主页"},
+            {SettingsTray,K::Toggle,L"最小化时隐藏到系统托盘"},
+            {SettingsAutoPause,K::Toggle,L"隐藏窗口时自动暂停视频"},
+        }},
+        {L"外观", {
+            {SettingsTheme,K::Choice,L"界面主题",L"跟随系统、浅色或深色"},
+        }},
+        {L"窗口与吸附", {
+            {SettingsSnap,K::Number,L"吸附距离（像素）",L"按住 Ctrl 拖动窗口可临时跳过吸附"},
+            {SettingsMaximizedTopDrag,K::Toggle,L"最大化时拖动顶部还原窗口"},
+        }},
+        {L"沉浸与穿透", {
+            {SettingsStyle,K::Choice,L"沉浸模式"},
+            {SettingsRadius,K::Number,L"挖孔半径（像素）"},
+            {SettingsHoleRefresh,K::Number,L"挖孔刷新间隔（ms）",L"10–100 ms，默认 16 ms"},
+            {SettingsOpacitySlider,K::Slider,L"整体透明模式不透明度",L"",true},
+            {SettingsOpacityEdit,K::Number,L"不透明度（%）",L"",true},
+            {SettingsTyping,K::Toggle,L"输入文字时暂停全局热键"},
+            {SettingsBackgroundMedia,K::Toggle,L"隐藏窗口时仍允许媒体热键"},
+        }},
+        {L"网页与视频", {
+            {SettingsFixedZoom,K::Toggle,L"固定网页缩放比例"},
+            {SettingsZoomPercent,K::Number,L"网页缩放（%）",L"25–500%，默认 100%"},
+            {SettingsBlankPageCheck,K::Number,L"白屏检测等待（秒）",L"3–30 秒，默认 5 秒。异常时尝试恢复，不定时刷新。"},
+            {SettingsAutoFitFullscreen,K::Toggle,L"视频全屏时自动适配窗口"},
+            {SettingsLockFullscreenAspect,K::Toggle,L"全屏后锁定画面比例"},
+            {SettingsHoldRate,K::Choice,L"长按快进倍速"},
+            {SettingsRenderMode,K::Choice,L"网页渲染模式",L"渲染模式修改需重启生效"},
+        }},
+        {L"快捷键", {
+            {0,K::Note,L"点击当前快捷键，再按下新组合键。支持 Ctrl / Alt / Shift 与鼠标按键。"}
+        }},
+        {L"日志与诊断", {
+            {SettingsLogAutoClean,K::Toggle,L"自动清理旧日志"},
+            {SettingsLogRetention,K::Choice,L"日志保留时间"},
+            {SettingsDiagnostics,K::Action,L"打开日志文件夹"},
+            {0,K::Note,L"日志保存在 config.ini 同级的 logs 目录，不记录网页网址、搜索词和 Cookie。"},
+        }},
+        {L"关于", {
+            {SettingsAbout,K::Action,L"关于小窗浏览器"},
+            {SettingsRepository,K::Action,L"GitHub 项目主页"},
+        }},
+    };
+    auto& hotkeyFields = groups[5].fields;
+    for (size_t i=0; i<kHotkeyCount; ++i) {
+        hotkeyFields.push_back({0,K::Note,state_.hotkeys[i].displayName});
+        hotkeyFields.push_back({SettingsHotkeyBase + static_cast<int>(i),K::Action,L""});
+        hotkeyFields.push_back({SettingsHotkeyEnabledBase + static_cast<int>(i),K::Toggle,L"启用此快捷键"});
+    }
+    return modernUi_.AttachDialog(window, groups, true);
+}
+
 void Application::ReadSettingsControls() {
     if (!settingsWindow_ || updatingSettingsControls_) return;
     updatingSettingsControls_ = true;
@@ -2450,9 +2610,10 @@ void Application::RefreshOpacityControls() {
     const HWND opacityControls[] = {settingsControls_.opacityLabel, settingsControls_.opacitySlider,
                                     settingsControls_.opacityEdit, settingsControls_.opacityPercent};
     for (HWND control : opacityControls) {
-        if (control) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+        if (control) ShowWindow(control, visible && !modernSettings_ ? SW_SHOWNA : SW_HIDE);
     }
     updatingSettingsControls_ = false;
+    if (modernSettings_) modernUi_.SyncDialog(settingsWindow_, visible);
 }
 
 void Application::BeginHotkeyCapture(HotkeyAction action) {
@@ -2460,7 +2621,9 @@ void Application::BeginHotkeyCapture(HotkeyAction action) {
     captureAction_ = action;
     HWND button = settingsControls_.hotkeys[HotkeyIndex(action)];
     SetWindowTextW(button, L"请按新按键…（Esc 取消）");
-    SetFocus(button ? button : settingsWindow_);
+    if (modernSettings_) {
+        modernUi_.SyncDialog(settingsWindow_, state_.settings.immersionStyle == ImmersionStyle::AutoHide);
+    } else SetFocus(button ? button : settingsWindow_);
     RefreshHotkeys();
     hotkeys_.BeginMouseCapture([this](UINT key, UINT modifiers) {
         ApplyCapturedHotkey(key, modifiers);
@@ -2517,6 +2680,8 @@ void Application::CancelHotkeyCapture() {
     }
     captureAction_.reset();
     hotkeys_.CancelMouseCapture();
+    if (modernSettings_)
+        modernUi_.SyncDialog(settingsWindow_, state_.settings.immersionStyle == ImmersionStyle::AutoHide);
     if (wasCapturing) {
         inputGuard_.Refresh();
         RefreshHotkeys();
@@ -2539,7 +2704,10 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
     case WM_CREATE:
         CreateSettingsControls(window);
         theme_.ApplyWindowTheme(window);
-        ApplyThemeToWindowTree(window, theme_.IsDark());
+        modernSettings_ = AttachModernSettings(window);
+        return 0;
+    case WM_SIZE:
+        if (modernSettings_) modernUi_.ResizeDialog(window);
         return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
@@ -2564,7 +2732,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.4.7-test.3\n\n"
+                L"小窗浏览器 v1.5.0-winui-preview.1\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -2679,6 +2847,8 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         ShowWindow(window, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        modernUi_.CloseDialog(window);
+        modernSettings_ = false;
         settingsWindow_ = nullptr;
         return 0;
     default:
@@ -2690,12 +2860,18 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
 void Application::ShowBookmarkWindow() {
     if (!bookmarkWindow_) {
         bookmarkWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kBookmarkWindowClass,
-            L"书签 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            L"书签 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(650), Scale(500), mainWindow_, nullptr, instance_, this);
         if (!bookmarkWindow_) return;
+        if (!modernBookmarks_) {
+            DestroyWindow(bookmarkWindow_);
+            ShowError(L"书签界面初始化失败", L"WinUI 3 书签窗口未能创建。");
+            return;
+        }
         CenterOwnedWindow(bookmarkWindow_, Scale(650), Scale(500));
     }
     RebuildBookmarkList();
+    modernUi_.SyncDialog(bookmarkWindow_);
     ShowWindow(bookmarkWindow_, SW_SHOWNORMAL);
     SetForegroundWindow(bookmarkWindow_);
 }
@@ -2761,11 +2937,20 @@ LRESULT CALLBACK Application::BookmarkWindowProc(HWND window, UINT message, WPAR
 
 LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
-    case WM_CREATE:
+    case WM_CREATE: {
         CreateBookmarkControls(window);
         theme_.ApplyWindowTheme(window);
-        ApplyThemeToWindowTree(window, theme_.IsDark());
+        using K = UiFieldKind;
+        modernBookmarks_ = modernUi_.AttachDialog(window, {{L"书签管理",{
+            {BookmarkList,K::List,L"我的书签"},
+            {BookmarkTitle,K::Text,L"标题"},
+            {BookmarkUrl,K::Text,L"网址"},
+            {BookmarkSave,K::Action,L"保存 / 新增"},
+            {BookmarkOpen,K::Action,L"打开选中书签"},
+            {BookmarkDelete,K::Action,L"删除选中书签"},
+        }}},false);
         return 0;
+    }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
         if (id == BookmarkList && HIWORD(wParam) == LBN_SELCHANGE) LoadSelectedBookmark();
@@ -2801,6 +2986,7 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
         return 0;
     }
     case WM_SIZE: {
+        if (modernBookmarks_) { modernUi_.ResizeDialog(window); return 0; }
         RECT client{}; GetClientRect(window, &client);
         const int margin = Scale(18), split = Scale(250), rightX = Scale(282);
         MoveWindow(bookmarkControls_.list, margin, margin, split - margin,
@@ -2835,7 +3021,9 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
         theme_.FillBackground(reinterpret_cast<HDC>(wParam), client, theme_.Palette().window); return 1;
     }
     case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
-    case WM_DESTROY: bookmarkWindow_ = nullptr; return 0;
+    case WM_DESTROY:
+        modernUi_.CloseDialog(window); modernBookmarks_ = false;
+        bookmarkWindow_ = nullptr; return 0;
     default: break;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -2844,12 +3032,18 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
 void Application::ShowPresetWindow() {
     if (!presetWindow_) {
         presetWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPresetWindowClass,
-            L"场景预设 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            L"场景预设 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(620), Scale(490), mainWindow_, nullptr, instance_, this);
         if (!presetWindow_) return;
+        if (!modernPresets_) {
+            DestroyWindow(presetWindow_);
+            ShowError(L"场景预设界面初始化失败", L"WinUI 3 预设窗口未能创建。");
+            return;
+        }
         CenterOwnedWindow(presetWindow_, Scale(620), Scale(490));
     }
     RebuildPresetList();
+    modernUi_.SyncDialog(presetWindow_);
     ShowWindow(presetWindow_, SW_SHOWNORMAL);
     SetForegroundWindow(presetWindow_);
 }
@@ -2976,10 +3170,24 @@ LRESULT CALLBACK Application::PresetWindowProc(HWND window, UINT message, WPARAM
 
 LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
-    case WM_CREATE:
+    case WM_CREATE: {
         CreatePresetControls(window);
         theme_.ApplyWindowTheme(window);
-        ApplyThemeToWindowTree(window, theme_.IsDark());
+        using K = UiFieldKind;
+        modernPresets_ = modernUi_.AttachDialog(window, {{L"场景预设",{
+            {PresetList,K::List,L"已保存的场景"},
+            {PresetName,K::Text,L"预设名称"},
+            {PresetApply,K::Action,L"一键应用"},
+            {PresetAdd,K::Action,L"保存当前场景"},
+            {PresetSaveName,K::Action,L"重命名"},
+            {PresetDelete,K::Action,L"删除"},
+            {PresetReset,K::Action,L"恢复默认设置"},
+            {0,K::Note,L"预设保存窗口、沉浸参数、热键及标签页；主题与 GPU 模式保持全局。"},
+        }}},false);
+        return 0;
+    }
+    case WM_SIZE:
+        if (modernPresets_) modernUi_.ResizeDialog(window);
         return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
@@ -3025,7 +3233,9 @@ LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wPara
         theme_.FillBackground(reinterpret_cast<HDC>(wParam), client, theme_.Palette().window); return 1;
     }
     case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
-    case WM_DESTROY: presetWindow_ = nullptr; return 0;
+    case WM_DESTROY:
+        modernUi_.CloseDialog(window); modernPresets_ = false;
+        presetWindow_ = nullptr; return 0;
     default: break;
     }
     return DefWindowProcW(window, message, wParam, lParam);

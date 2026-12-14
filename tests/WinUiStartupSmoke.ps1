@@ -244,7 +244,28 @@ TabTitle0=Startup
             Wait-Check 'restore fixture after failed keyboard regression' { Is-Page $first 'WinUI smoke' }
         }
     }
-    Send-WindowMessage $window 0x0111 1010 # WM_COMMAND / Settings
+    # All primary toolbar commands must have direct, accessible controls.
+    foreach ($entry in @('Browser.Star','Browser.Bookmarks','Browser.Presets','Browser.Settings')) {
+        Wait-Check "direct toolbar entry $entry" {
+            $control = Get-Control $window $entry
+            $control -and -not $control.Current.IsOffscreen -and $control.Current.IsEnabled
+        }
+    }
+    foreach ($entry in @(
+        @{ Id='Browser.Bookmarks'; Class='XiaoChuangBookmarksV14Smoke' },
+        @{ Id='Browser.Presets'; Class='XiaoChuangPresetsV14Smoke' }
+    )) {
+        (Get-Control $window $entry.Id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Wait-Check "direct entry $($entry.Id) opens its dialog" {
+            $popup = [WinUiSmokeNative]::FindWindowByClass($entry.Class)
+            $popup -and [WinUiSmokeNative]::IsWindowVisible($popup)
+        }
+        Send-WindowMessage ([WinUiSmokeNative]::FindWindowByClass($entry.Class)) 0x0010 0
+        Wait-Check "dialog $($entry.Id) closes" {
+            -not [WinUiSmokeNative]::IsWindowVisible([WinUiSmokeNative]::FindWindowByClass($entry.Class))
+        }
+    }
+    (Get-Control $window 'Browser.Settings').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $settingsClass = 'XiaoChuangSettingsV14Smoke'
     Wait-Check 'settings window opens' {
         $hwnd = [WinUiSmokeNative]::FindWindowByClass($settingsClass)

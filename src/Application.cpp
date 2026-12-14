@@ -384,7 +384,7 @@ void Application::LayoutMainControls() {
     if (modernUi_.HasToolbar()) {
         if (chromeVisible) {
             const int edge = windowModes_.IsSeamlessMaximized() ? 0 : Scale(kResizeBorderDip);
-            const int cap = Scale(32);
+            const int cap = Scale(36);
             const int captionStart = std::max(edge, width - 3 * cap);
             const int dragReserve = std::min(Scale(70), std::max(Scale(12), (captionStart - edge) / 4));
             const int tabRight = std::max(edge + 1, captionStart - dragReserve);
@@ -520,8 +520,8 @@ int Application::Scale(int value) const {
 void Application::UpdateDpi(UINT dpi) {
     dpi_ = dpi ? dpi : 96;
     // WinUI's standard interactive controls need a little more vertical space.
-    tabRowHeight_ = Scale(48);
-    navigationRowHeight_ = Scale(42);
+    tabRowHeight_ = Scale(44);
+    navigationRowHeight_ = Scale(36);
     chromeHeight_ = tabRowHeight_ + navigationRowHeight_;
     if (uiFont_) DeleteObject(uiFont_);
     if (titleFont_) DeleteObject(titleFont_);
@@ -582,7 +582,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
         info->ptMinTrackSize = windowModes_.IsImmersive()
-            ? POINT{Scale(64), Scale(64)} : POINT{Scale(160), Scale(120)};
+            ? POINT{Scale(64), Scale(64)} : POINT{Scale(224), Scale(120)};
         return 0;
     }
     case WM_DPICHANGED: {
@@ -992,8 +992,25 @@ void Application::DrawOwnerItem(const DRAWITEMSTRUCT& item) {
     GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
     const bool topChromeButton = GetParent(item.hwndItem) == mainWindow_ &&
         (item.CtlID == AddTab || item.CtlID == Minimize || item.CtlID == Maximize || item.CtlID == Close);
+    // Keep the Win32 caption hit regions, but render fixed-size system icons
+    // instead of text characters with inconsistent visual proportions.
+    HFONT captionFont = nullptr;
+    HGDIOBJ previousCaptionFont = nullptr;
+    if (topChromeButton && item.CtlID != AddTab) {
+        const wchar_t glyph = item.CtlID == Minimize ? L'\uE921' :
+            item.CtlID == Close ? L'\uE8BB' :
+            windowModes_.IsSeamlessMaximized() ? L'\uE923' : L'\uE922';
+        text[0] = glyph;
+        text[1] = L'\0';
+        captionFont = CreateFontW(-Scale(12),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
+            DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE,L"Segoe MDL2 Assets");
+        if (captionFont) previousCaptionFont = SelectObject(item.hDC,captionFont);
+    }
     theme_.DrawOwnerButton(item, text, item.CtlID == Go, item.CtlID == Close,
                            topChromeButton ? theme_.Palette().chrome : theme_.Palette().window);
+    if (previousCaptionFont) SelectObject(item.hDC,previousCaptionFont);
+    if (captionFont) DeleteObject(captionFont);
     if (oldFont) SelectObject(item.hDC, oldFont);
 }
 
@@ -2494,7 +2511,18 @@ bool Application::AttachModernSettings(HWND window) {
         hotkeyFields.push_back({SettingsHotkeyBase + static_cast<int>(i),K::Action,L""});
         hotkeyFields.push_back({SettingsHotkeyEnabledBase + static_cast<int>(i),K::Toggle,L"启用此快捷键"});
     }
-    return modernUi_.AttachDialog(window, groups, true);
+    // Keep every existing setting and adapter, but present four headings
+    // in one scroll surface instead of eight separate pages.
+    std::vector<UiGroup> combined{
+        {L"常规与窗口",{}}, {L"沉浸与快捷键",{}},
+        {L"网页与视频",{}}, {L"日志与关于",{}}
+    };
+    const int destinations[] = {0,0,0,1,2,1,3,3};
+    for (size_t i=0;i<groups.size();++i) {
+        auto& fields = combined[destinations[i]].fields;
+        fields.insert(fields.end(),groups[i].fields.begin(),groups[i].fields.end());
+    }
+    return modernUi_.AttachDialog(window, combined, true);
 }
 
 void Application::ReadSettingsControls() {

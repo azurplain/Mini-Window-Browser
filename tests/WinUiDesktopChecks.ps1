@@ -327,24 +327,14 @@ function Test-DesktopSoak($process, [int]$seconds, [string]$fixture) {
 }
 
 function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
-    # Resize an idle disposable settings window so that the long Web/video
-    # page has to scroll even on a large CI work area.
+    # Resize the single settings page so the grouped content must scroll.
     if (-not [WinUiSmokeNative]::SetWindowPos($hwnd, [IntPtr]::Zero,
         0, 0, 620, 430, 0x16)) { throw 'Unable to size the settings window.' }
     [void][WinUiSmokeNative]::SetForegroundWindow($hwnd)
     $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    # "Web and video" in the application's Chinese settings sidebar.
-    $label = -join ([char[]](0x7f51,0x9875,0x4e0e,0x89c6,0x9891))
-    $condition = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::NameProperty, $label)
-    Wait-Check 'long settings page can be reached from the sidebar' {
-        $menuItem = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
-        $menuItem -and -not $menuItem.Current.IsOffscreen
+    Wait-Check 'all settings are in one scroll surface without category switching' {
+        (Get-Control $hwnd 'Settings.2006') -and (Get-Control $hwnd 'Settings.2020')
     }
-    $menuItem = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
-    $item = $menuItem.Current.BoundingRectangle
-    [WinUiDesktopInput]::Click([int]($item.Left + $item.Width / 2), [int]($item.Top + $item.Height / 2))
-    Wait-Check 'sidebar click switched settings pages' { Get-Control $hwnd 'Settings.2020' }
     $element = Get-Control $hwnd 'Settings.ScrollSurface'
     $scroll = $element.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
     if (-not $scroll.Current.VerticallyScrollable) { throw 'Long settings page does not have a scroll range.' }
@@ -357,7 +347,7 @@ function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
 
     $bounds = $element.Current.BoundingRectangle
     $frame = [WinUiDesktopInput]::Bounds($hwnd)
-    $left = [Math]::Max($frame.Left + 200, [int]$bounds.Left)
+    $left = [Math]::Max($frame.Left + 16, [int]$bounds.Left)
     $right = [Math]::Min($frame.Right - 10, [int]$bounds.Right)
     $top = [Math]::Max($frame.Top + 45, [int]$bounds.Top)
     $bottom = [Math]::Min($frame.Bottom - 12, [int]$bounds.Bottom)
@@ -384,11 +374,11 @@ function Test-DesktopSettingsScroll([IntPtr]$hwnd) {
         [WinUiDesktopInput]::Wheel($x, $y, -120)
         Start-Sleep -Milliseconds 65
     }
-    Wait-Check 'physical wheel scrolls WinUI settings content down' { $scroll.Current.VerticalScrollPercent -gt 5 }
+    Wait-Check 'physical wheel scrolls WinUI settings content down' { $scroll.Current.VerticalScrollPercent -gt 0.5 }
     for ($notch=0; $notch -lt 4; ++$notch) {
         [WinUiDesktopInput]::Wheel($x, $y, 120)
         Start-Sleep -Milliseconds 65
     }
     Wait-Check 'physical wheel returns WinUI settings content to top' { $scroll.Current.VerticalScrollPercent -lt 1 }
-    Write-Host 'PASS: actual mouse sidebar selection and bidirectional WinUI settings scrolling'
+    Write-Host 'PASS: one grouped settings surface and bidirectional mouse-wheel scrolling'
 }

@@ -126,6 +126,60 @@ c::Button Button(const wchar_t* title, std::function<void()> action) {
     result.Click([action = std::move(action)](auto const&, auto const&) { action(); });
     return result;
 }
+// Use the system symbol font (Fluent on Windows 11, MDL2 fallback on Windows 10).
+c::FontIcon ToolbarIcon(wchar_t glyph) {
+    c::FontIcon icon;
+    try {
+        icon = m::XamlReader::Load(LR"(<FontIcon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" FontFamily="{ThemeResource SymbolThemeFontFamily}" FontSize="16"/>)").as<c::FontIcon>();
+    } catch (...) {
+        icon.FontFamily(x::Media::FontFamily(L"Segoe MDL2 Assets"));
+        icon.FontSize(16);
+    }
+    icon.Glyph(hstring(std::wstring(1,glyph)));
+    return icon;
+}
+c::Button ToolbarButton(wchar_t glyph, const wchar_t* title, const wchar_t* automationId,
+                        std::function<void()> action) {
+    auto button = Button(title, std::move(action));
+    button.Content(ToolbarIcon(glyph));
+    button.Width(30);
+    button.Height(30);
+    button.MinWidth(30);
+    button.MinHeight(30);
+    button.Padding({0,0,0,0});
+    button.HorizontalContentAlignment(x::HorizontalAlignment::Center);
+    button.VerticalContentAlignment(x::VerticalAlignment::Center);
+    button.VerticalAlignment(x::VerticalAlignment::Center);
+    c::ToolTipService::SetToolTip(button,box_value(hstring(title)));
+    x::Automation::AutomationProperties::SetName(button,hstring(title));
+    x::Automation::AutomationProperties::SetAutomationId(button,hstring(automationId));
+    return button;
+}
+void PaintToolbarSurface(c::Border const& border) {
+    // XAML Islands are independently composed. A transparent brush (or no
+    // brush at all) can reveal the desktop instead of the Win32 backing color.
+    HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+    winrt::Windows::UI::Color color{};
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON)) {
+        const auto rgb = GetSysColor(COLOR_WINDOW);
+        color = {255,GetRValue(rgb),GetGValue(rgb),GetBValue(rgb)};
+    } else {
+        color = border.ActualTheme() == x::ElementTheme::Dark
+            ? winrt::Windows::UI::Color{255,32,32,32}
+            : winrt::Windows::UI::Color{255,243,243,243};
+    }
+    border.Background(x::Media::SolidColorBrush(color));
+}
+c::Border ToolbarSurface() {
+    c::Border border;
+    border.IsHitTestVisible(true);
+    border.ActualThemeChanged([](auto const& sender,auto const&) {
+        PaintToolbarSurface(sender.template as<c::Border>());
+    });
+    PaintToolbarSurface(border);
+    return border;
+}
 void GridColumn(c::Grid const& grid, double width, x::GridUnitType unit) {
     c::ColumnDefinition column;
     column.Width({width, unit});
@@ -175,6 +229,7 @@ struct Dialog {
     std::vector<Binding> fields;
     bool syncing = false;
     bool showOpacity = true;
+    bool compactSettings = false;
 };
 } // namespace
 
@@ -269,14 +324,17 @@ struct WinUiHost::Impl {
         };
 
         auto card = Surface(true);
+        if (dialog.compactSettings) card.Padding({12,8,12,8});
         c::StackPanel content;
-        content.Spacing(8);
+        content.Spacing(dialog.compactSettings ? 4 : 8);
+        c::StackPanel text;
+        text.Spacing(3);
         if (!spec.label.empty() && spec.kind != UiFieldKind::Action) {
-            content.Children().Append(Label(spec.label));
+            text.Children().Append(Label(spec.label));
             if (!spec.description.empty()) {
                 auto description = Label(spec.description, 12);
                 description.Opacity(.72);
-                content.Children().Append(description);
+                text.Children().Append(description);
             }
         }
         x::FrameworkElement element{nullptr};
@@ -389,8 +447,27 @@ struct WinUiHost::Impl {
             hstring(L"Settings." + std::to_wstring(spec.id)));
         if (!spec.label.empty())
             x::Automation::AutomationProperties::SetName(element, hstring(spec.label));
-        content.Children().Append(element);
-        card.Child(content);
+        const bool inlineField = dialog.compactSettings && !spec.label.empty() &&
+            (spec.kind == UiFieldKind::Toggle || spec.kind == UiFieldKind::Number ||
+             spec.kind == UiFieldKind::Choice);
+        if (inlineField) {
+            c::Grid line;
+            GridColumn(line,1,x::GridUnitType::Star);
+            GridColumn(line,1,x::GridUnitType::Auto);
+            line.ColumnSpacing(12);
+            text.VerticalAlignment(x::VerticalAlignment::Center);
+            line.Children().Append(text);
+            element.VerticalAlignment(x::VerticalAlignment::Center);
+            element.HorizontalAlignment(x::HorizontalAlignment::Right);
+            element.MaxWidth(180);
+            c::Grid::SetColumn(element,1);
+            line.Children().Append(element);
+            card.Child(line);
+        } else {
+            if (text.Children().Size()) content.Children().Append(text);
+            content.Children().Append(element);
+            card.Child(content);
+        }
         Binding binding{spec, proxy, element, card, {}};
         if (spec.kind == UiFieldKind::Choice || spec.kind == UiFieldKind::List)
             binding.items = ListStrings(proxy,spec.kind == UiFieldKind::Choice);
@@ -479,22 +556,25 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         }
         tabs.ContextFlyout(menu);
         impl_->tabView = tabs;
-        impl_->tabsIsland.Open(parent,tabs);
+        auto tabBackground = ToolbarSurface();
+        // TabView retains its own theme-aware templates; the opaque root
+        // covers every unused part of the strip as well.
+        tabBackground.Child(tabs);
+        impl_->tabsIsland.Open(parent,tabBackground);
 
-        auto background = Surface(false);
+        auto background = ToolbarSurface();
         c::Grid row;
-        row.ColumnSpacing(4);
+        row.ColumnSpacing(3);
         row.Padding({4,2,4,2});
         GridColumn(row,1,x::GridUnitType::Star);
-        GridColumn(row,1,x::GridUnitType::Auto);
-        GridColumn(row,1,x::GridUnitType::Auto);
-        GridColumn(row,1,x::GridUnitType::Auto);
+        for (int i=0;i<5;++i) GridColumn(row,1,x::GridUnitType::Auto);
         c::TextBox address;
         address.PlaceholderText(L"搜索或输入网址");
         x::Automation::AutomationProperties::SetAutomationId(address, L"Browser.Address");
         x::Automation::AutomationProperties::SetName(address, L"地址栏");
         address.Text(TextOf(addressProxy));
         address.MinWidth(32);
+        address.VerticalAlignment(x::VerticalAlignment::Center);
         address.TextChanged([model](auto const& sender,auto const&) {
             if (!model->syncingAddress && IsWindow(model->addressProxy))
                 SetWindowTextW(model->addressProxy,sender.template as<c::TextBox>().Text().c_str());
@@ -515,28 +595,17 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         address.GotFocus([focusChanged](auto const&,auto const&) { focusChanged(); });
         address.LostFocus([focusChanged](auto const&,auto const&) { focusChanged(); });
         row.Children().Append(address);
-        auto go = Button(L"前往",[model, submitAddress]{ submitAddress(model->address); });
-        x::Automation::AutomationProperties::SetAutomationId(go, L"Browser.Go");
-        c::Grid::SetColumn(go,1);
-        row.Children().Append(go);
-        auto star = Button(L"☆",[command]{command(1007);});
-        c::ToolTipService::SetToolTip(star,box_value(L"收藏当前网页"));
-        c::Grid::SetColumn(star,2);
-        row.Children().Append(star);
-        c::Button more;
-        more.Content(box_value(L"⋯"));
-        c::ToolTipService::SetToolTip(more,box_value(L"书签、预设与设置"));
-        c::MenuFlyout flyout;
-        for (const auto& pair : std::vector<std::pair<int,const wchar_t*>>{
-            {1008,L"书签"},{1009,L"场景预设"},{1010,L"设置"}}) {
-            c::MenuFlyoutItem item;
-            item.Text(pair.second);
-            item.Click([command,id=pair.first](auto const&,auto const&) {command(id);});
-            flyout.Items().Append(item);
+        auto go = ToolbarButton(L'\uE72A',L"前往",L"Browser.Go",
+            [model, submitAddress]{ submitAddress(model->address); });
+        auto star = ToolbarButton(L'\uE734',L"收藏当前网页",L"Browser.Star",[command]{command(1007);});
+        auto bookmarks = ToolbarButton(L'\uE8A4',L"书签",L"Browser.Bookmarks",[command]{command(1008);});
+        auto presets = ToolbarButton(L'\uE8A9',L"场景预设",L"Browser.Presets",[command]{command(1009);});
+        auto settings = ToolbarButton(L'\uE713',L"设置",L"Browser.Settings",[command]{command(1010);});
+        int column = 1;
+        for (auto const& button : {go,star,bookmarks,presets,settings}) {
+            c::Grid::SetColumn(button,column++);
+            row.Children().Append(button);
         }
-        more.Flyout(flyout);
-        c::Grid::SetColumn(more,3);
-        row.Children().Append(more);
         background.Child(row);
         impl_->address = address;
         impl_->star = star;
@@ -603,17 +672,22 @@ void WinUiHost::SyncAddress(const std::wstring& address) {
     impl_->syncingAddress=false;
 }
 void WinUiHost::SyncStar(bool starred) {
-    if (impl_->star) impl_->star.Content(box_value(starred?L"★":L"☆"));
+    if (impl_->star) {
+        const wchar_t* title = starred ? L"取消收藏当前网页" : L"收藏当前网页";
+        impl_->star.Content(ToolbarIcon(starred ? L'\uE735' : L'\uE734'));
+        c::ToolTipService::SetToolTip(impl_->star,box_value(hstring(title)));
+        x::Automation::AutomationProperties::SetName(impl_->star,hstring(title));
+    }
 }
 bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool sidebar) {
     if (impl_->dialogs.contains(parent)) return true;
     auto dialog=std::make_unique<Dialog>();
     dialog->parent=parent;
     dialog->syncing=true;
+    dialog->compactSettings=sidebar;
     try {
         auto background=Surface(false);
         c::Grid layout;
-        if (sidebar) GridColumn(layout,180,x::GridUnitType::Pixel);
         GridColumn(layout,1,x::GridUnitType::Star);
         c::ScrollViewer scroll;
 #ifdef XIAOCHUANG_SMOKE_TEST
@@ -622,40 +696,24 @@ bool WinUiHost::AttachDialog(HWND parent,const std::vector<UiGroup>& groups,bool
         scroll.VerticalScrollBarVisibility(c::ScrollBarVisibility::Auto);
         scroll.HorizontalScrollMode(c::ScrollMode::Disabled);
         scroll.HorizontalScrollBarVisibility(c::ScrollBarVisibility::Disabled);
-        std::vector<x::FrameworkElement> pages;
-        for (const auto& group:groups) {
-            c::StackPanel page;
-            page.Padding({24,24,24,32});
-            page.Spacing(10);
-            page.Children().Append(Label(group.title,28));
-            for (const auto& spec:group.fields)
-                page.Children().Append(impl_->MakeField(*dialog,spec));
-            pages.push_back(page);
-        }
-        if (pages.empty()) return false;
-        scroll.Content(pages.front());
+        if (groups.empty()) return false;
+        c::StackPanel page;
+        page.Padding({16,16,16,24});
+        page.Spacing(6);
         if (sidebar) {
-            c::StackPanel left;
-            left.Spacing(12);
-            left.Padding({12,24,12,16});
-            left.Children().Append(Label(L"小窗设置",20));
+            page.Children().Append(Label(L"设置",24));
             auto subtitle=Label(L"修改即时保存",12);
             subtitle.Opacity(.7);
-            left.Children().Append(subtitle);
-            c::ListView navigation;
-            for (const auto& group:groups) navigation.Items().Append(box_value(hstring(group.title)));
-            navigation.SelectedIndex(0);
-            navigation.SelectionChanged([pages,scroll](auto const& sender,auto const&) {
-                const int index=sender.template as<c::ListView>().SelectedIndex();
-                if(index>=0 && index<static_cast<int>(pages.size())) {
-                    scroll.Content(pages[static_cast<size_t>(index)]);
-                    scroll.ChangeView(nullptr,0.0,nullptr,true);
-                }
-            });
-            left.Children().Append(navigation);
-            layout.Children().Append(left);
-            c::Grid::SetColumn(scroll,1);
+            page.Children().Append(subtitle);
         }
+        for (const auto& group:groups) {
+            auto heading=Label(group.title,sidebar ? 18 : 24);
+            heading.Margin({0,12,0,2});
+            page.Children().Append(heading);
+            for (const auto& spec:group.fields)
+                page.Children().Append(impl_->MakeField(*dialog,spec));
+        }
+        scroll.Content(page);
         layout.Children().Append(scroll);
         background.Child(layout);
         // Hide only the old direct-child adapters before creating the island.

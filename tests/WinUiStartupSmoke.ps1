@@ -42,6 +42,21 @@ public static class WinUiSmokeNative {
         return SendMessageTimeout(window, 0x8045, UIntPtr.Zero, IntPtr.Zero, 2, 1000, out result)
             != IntPtr.Zero && result.ToUInt64() == 3;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public int Left, Top, Right, Bottom;
+    }
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    public static bool IsMenuOpen(IntPtr window) {
+        uint pid;
+        uint tid = GetWindowThreadProcessId(window, out pid);
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return tid != 0 && GetGUIThreadInfo(tid, ref info) &&
+            (info.Flags & 4) != 0 && info.MenuOwner == window;
+    }
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
@@ -251,8 +266,25 @@ TabTitle0=Startup
             $control -and -not $control.Current.IsOffscreen -and $control.Current.IsEnabled
         }
     }
+    # Bookmarks has always opened a quick-access menu; management is its
+    # last item. Do not change the existing user interaction to satisfy a test.
+    if ($DesktopInput) {
+        [void][WinUiSmokeNative]::SetForegroundWindow($window)
+        (Get-Control $window 'Browser.Bookmarks').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Wait-Check 'bookmark quick-access menu opens' { [WinUiSmokeNative]::IsMenuOpen($window) }
+        [WinUiDesktopInput]::Press(0x23) # End selects the final Manage bookmarks item
+        [WinUiDesktopInput]::Press(0x0D) # Enter
+        Wait-Check 'bookmark management opens from the quick-access menu' {
+            $popup = [WinUiSmokeNative]::FindWindowByClass('XiaoChuangBookmarksV14Smoke')
+            $popup -and [WinUiSmokeNative]::IsWindowVisible($popup)
+        }
+        Send-WindowMessage ([WinUiSmokeNative]::FindWindowByClass('XiaoChuangBookmarksV14Smoke')) 0x0010 0
+        Wait-Check 'bookmark management closes' {
+            -not [WinUiSmokeNative]::IsWindowVisible([WinUiSmokeNative]::FindWindowByClass('XiaoChuangBookmarksV14Smoke'))
+        }
+        Write-Host 'PASS: direct bookmark button, original quick-access menu and management window'
+    }
     foreach ($entry in @(
-        @{ Id='Browser.Bookmarks'; Class='XiaoChuangBookmarksV14Smoke' },
         @{ Id='Browser.Presets'; Class='XiaoChuangPresetsV14Smoke' }
     )) {
         (Get-Control $window $entry.Id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()

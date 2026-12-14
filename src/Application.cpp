@@ -1937,7 +1937,17 @@ void Application::ShowBookmarkMenu() {
     AppendMenuW(menu, MF_STRING, kManageBookmarksCommand, L"管理书签…");
 
     RECT button{};
-    GetWindowRect(bookmarkButton_, &button);
+    // The old Win32 bookmark button is a hidden adapter, not the visible
+    // toolbar anchor. Use the actual XAML control in physical screen pixels.
+    if (!modernUi_.BookmarkButtonScreenRect(button)) {
+        if (modernUi_.HasToolbar()) {
+            POINT anchor{};
+            GetCursorPos(&anchor);
+            button = RECT{anchor.x,anchor.y,anchor.x,anchor.y};
+        } else {
+            GetWindowRect(bookmarkButton_, &button);
+        }
+    }
     SetForegroundWindow(mainWindow_);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN |
         TPM_RIGHTBUTTON, button.left, button.bottom + Scale(2), 0, mainWindow_, nullptr);

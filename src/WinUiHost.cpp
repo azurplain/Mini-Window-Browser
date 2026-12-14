@@ -245,6 +245,7 @@ struct WinUiHost::Impl {
     c::TabView tabView{nullptr};
     c::TextBox address{nullptr};
     c::Button star{nullptr};
+    c::Button bookmarks{nullptr};
     HWND addressProxy = nullptr;
     bool syncingTabs = false;
     bool syncingAddress = false;
@@ -609,6 +610,7 @@ bool WinUiHost::AttachToolbar(HWND parent, HWND addressProxy,
         background.Child(row);
         impl_->address = address;
         impl_->star = star;
+        impl_->bookmarks = bookmarks;
         impl_->navigationIsland.Open(parent,background);
         SetTheme(impl_->mode);
         return true;
@@ -625,6 +627,7 @@ void WinUiHost::CloseToolbar() noexcept {
     impl_->tabView = nullptr;
     impl_->address = nullptr;
     impl_->star = nullptr;
+    impl_->bookmarks = nullptr;
     impl_->addressProxy = nullptr;
     impl_->textFocusChanged = {};
     impl_->syncingTabs = false;
@@ -670,6 +673,25 @@ void WinUiHost::SyncAddress(const std::wstring& address) {
     impl_->syncingAddress=true;
     impl_->address.Text(address);
     impl_->syncingAddress=false;
+}
+bool WinUiHost::BookmarkButtonScreenRect(RECT& rect) const noexcept {
+    try {
+        const auto button = impl_->bookmarks;
+        const auto& island = impl_->navigationIsland;
+        if (!button || !island.root || !island.window) return false;
+        const auto root = button.XamlRoot();
+        if (!root || button.ActualWidth() <= 0 || button.ActualHeight() <= 0) return false;
+        const auto bounds = button.TransformToVisual(island.root).TransformBounds({
+            0,0,static_cast<float>(button.ActualWidth()),static_cast<float>(button.ActualHeight())});
+        const double scale = root.RasterizationScale();
+        POINT origin{};
+        if (!ClientToScreen(island.window,&origin)) return false;
+        rect = RECT{origin.x + static_cast<LONG>(bounds.X * scale),
+                    origin.y + static_cast<LONG>(bounds.Y * scale),
+                    origin.x + static_cast<LONG>((bounds.X + bounds.Width) * scale),
+                    origin.y + static_cast<LONG>((bounds.Y + bounds.Height) * scale)};
+        return true;
+    } catch (...) { return false; }
 }
 void WinUiHost::SyncStar(bool starred) {
     if (impl_->star) {

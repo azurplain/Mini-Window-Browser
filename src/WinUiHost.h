@@ -44,6 +44,7 @@ public:
     void SyncTabs(const std::vector<TabData>& tabs, int selected);
     void SyncAddress(const std::wstring& address);
     void SyncStar(bool starred);
+    bool BookmarkButtonScreenRect(RECT& rect) const noexcept;
     bool AttachDialog(HWND parent, const std::vector<UiGroup>& groups, bool sidebar);
     void ResizeDialog(HWND parent);
     void SyncDialog(HWND parent, bool showOpacity = true);

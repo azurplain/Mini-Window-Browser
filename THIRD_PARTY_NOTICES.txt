@@ -1,4 +1,4 @@
-Mini-Window-Browser v1.4.4 - Third-party notices
+Mini-Window-Browser v1.5 - Third-party notices
 ======================================================
 
 Microsoft Edge WebView2 SDK 1.0.4078.44
@@ -19,4 +19,4 @@ Package notices: licenses/WIL-ThirdPartyNotices.txt
 
 The v1.4 application icon was generated specifically for this project and does
 not embed third-party trademarks or text. The UI is rendered with Windows
-Direct2D/DirectWrite and does not redistribute WinUI or Windows App SDK files.
+Direct2D/GDI and does not redistribute WinUI or Windows App SDK files.

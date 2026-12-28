@@ -34,6 +34,71 @@ const wchar_t* WindowModeText(WindowMode mode) {
 
 } // namespace
 
+std::wstring RuntimeVersionNumber(std::wstring_view raw) {
+    const auto number = raw.substr(0, raw.find(L' '));
+    if (number.empty() || number.size() > 48) return {};
+    bool digit = false;
+    int dots = 0;
+    for (const auto c : number) {
+        if (c >= L'0' && c <= L'9') digit = true;
+        else if (c == L'.' && digit) { ++dots; digit = false; }
+        else return {};
+    }
+    if (!digit || dots != 3) return {};
+    return std::wstring(number);
+}
+
+std::string HostLogFields(bool configured, bool ready, std::wstring_view runtime,
+                          RenderMode active, RenderMode requested) {
+    const auto version = RuntimeVersionNumber(runtime);
+    const auto mode = [](RenderMode m) {
+        return m == RenderMode::SoftwareCompatibility ? "software" : "auto_gpu";
+    };
+    std::string fields = std::string("version=1.5 request=") + kHostRequest;
+    fields += configured ? " configured=1" : " configured=0";
+    fields += " actual=unknown";
+    fields += ready ? " ready=1" : " ready=0";
+    fields += " runtime=";
+    if (version.empty()) fields += "unknown";
+    else for (const auto ch : version) fields.push_back(static_cast<char>(ch));
+    fields += std::string(" render=") + mode(active) + " selected_render=" + mode(requested);
+    return fields;
+}
+
+VideoReport ParseVideoReport(std::wstring_view result) {
+    if (result == L"null")
+        return {VideoReport::Status::NoVideo, L"主页面未检测到视频，嵌入式播放器可能无法统计", "result=no_video"};
+    if (result.empty() || result.size() > 96 || result.front() != L'[') return {};
+    result.remove_prefix(1);
+    std::array<long long, 5> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i >= 3 && result.starts_with(L"-1")) {
+            values[i] = -1;
+            result.remove_prefix(2);
+        } else {
+            const auto digits = result.find_first_not_of(L"0123456789");
+            if (!digits || digits > 16) return {};
+            for (const wchar_t c : result.substr(0, digits)) values[i] = values[i] * 10 + c - L'0';
+            result.remove_prefix(digits);
+        }
+        if (result.empty() || result.front() != (i + 1 == values.size() ? L']' : L',')) return {};
+        result.remove_prefix(1);
+    }
+    const auto [width, height, paused, total, dropped] = values;
+    if (!result.empty() || width > 65535 || height > 65535 || paused > 1 ||
+        (total >= 0 && dropped > total)) return {};
+    std::wstring text = width && height ? std::to_wstring(width) + L" × " + std::to_wstring(height) : L"尺寸未知";
+    text += paused ? L"　已暂停" : L"　播放中";
+    if (total >= 0) text += L"　累计 " + std::to_wstring(total) + L" 帧";
+    if (dropped >= 0) text += L"　丢帧 " + std::to_wstring(dropped);
+    if (total < 0 && dropped < 0) text += L"　播放器未提供帧数";
+    std::string fields = "result=ok width=" + std::to_string(width) + " height=" + std::to_string(height) +
+        " paused=" + std::to_string(paused);
+    if (total >= 0) fields += " total=" + std::to_string(total);
+    if (dropped >= 0) fields += " dropped=" + std::to_string(dropped);
+    return {VideoReport::Status::Sample, std::move(text), std::move(fields)};
+}
+
 std::wstring BuildSystemDiagnostics(const AppState& state,
                                     const std::wstring& webViewVersion,
                                     WindowMode windowMode) {
@@ -45,18 +110,20 @@ std::wstring BuildSystemDiagnostics(const AppState& state,
             rtlGetVersion(reinterpret_cast<OSVERSIONINFOW*>(&version));
         }
     }
+    const auto runtime = RuntimeVersionNumber(webViewVersion);
     std::wostringstream output;
-    output << L"Mini Window Browser 1.4.7-test.3\r\n"
+    output << L"Mini Window Browser 1.5\r\n"
            << L"Windows: " << version.dwMajorVersion << L'.' << version.dwMinorVersion
            << L" build " << version.dwBuildNumber << L"\r\n"
            << L"HAGS: " << HagsState() << L"\r\n"
-           << L"WebView2 Runtime: " << (webViewVersion.empty() ? L"尚未初始化" : webViewVersion) << L"\r\n"
-           << L"RenderMode: " << (state.settings.renderMode == RenderMode::SoftwareCompatibility
+           << L"WebView2 Runtime: " << (runtime.empty() ? L"尚未初始化" : runtime) << L"\r\n"
+           << L"Configured RenderMode: " << (state.settings.renderMode == RenderMode::SoftwareCompatibility
                 ? L"Software compatibility (--disable-gpu)" : L"Automatic GPU") << L"\r\n"
            << L"WindowMode: " << WindowModeText(windowMode) << L"\r\n"
            << L"Hole mode: fully transparent cursor hole (fixed)\r\n"
            << L"Hole refresh interval: " << state.settings.holeRefreshMs << L"ms\r\n"
            << L"Blank page check delay: " << state.settings.blankPageCheckSeconds << L"s\r\n"
+           << L"Hover opacity limit: " << state.settings.hoverOpacityPercent << L"%\r\n"
            << L"Auto-hide opacity: " << state.settings.autoHideOpacityPercent << L"%\r\n"
            << L"Hold rate: " << state.settings.holdPlaybackRate << L"x\r\n"
            << L"Fixed web zoom: " << (state.settings.fixedWebZoomEnabled ? L"enabled, " : L"disabled, ")
@@ -118,23 +185,21 @@ std::wstring DecodeExecuteScriptString(const std::wstring& value) {
 }
 
 bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
-    if (!OpenClipboard(owner)) return false;
-    EmptyClipboard();
     const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (!memory) {
-        CloseClipboard();
-        return false;
-    }
+    if (!memory) return false;
     void* destination = GlobalLock(memory);
     if (!destination) {
         GlobalFree(memory);
-        CloseClipboard();
         return false;
     }
     memcpy(destination, text.c_str(), bytes);
     GlobalUnlock(memory);
-    if (!SetClipboardData(CF_UNICODETEXT, memory)) {
+    if (!OpenClipboard(owner)) {
+        GlobalFree(memory);
+        return false;
+    }
+    if (!EmptyClipboard() || !SetClipboardData(CF_UNICODETEXT, memory)) {
         GlobalFree(memory);
         CloseClipboard();
         return false;

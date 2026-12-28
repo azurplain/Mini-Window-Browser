@@ -70,7 +70,19 @@
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Label="UserMacros">
+    <WindowToVisual Condition="'$(WindowToVisual)'=='' and '$(VisualHost)'!='true'">true</WindowToVisual>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(VisualHost)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>XC_VISUAL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(WindowToVisual)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>XC_WINDOW_TO_VISUAL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(SmokeTestAsInvoker)'=='true'">
     <ClCompile>
       <PreprocessorDefinitions>XIAOCHUANG_SMOKE_TEST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -88,8 +100,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'=='true'">AsInvoker</UACExecutionLevel>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'!='true'">RequireAdministrator</UACExecutionLevel>
+      <UACExecutionLevel>AsInvoker</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -108,8 +119,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <OutputFile>$(OutDir)XiaoChuang.exe</OutputFile>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'=='true'">AsInvoker</UACExecutionLevel>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'!='true'">RequireAdministrator</UACExecutionLevel>
+      <UACExecutionLevel>AsInvoker</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -124,8 +134,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'=='true'">AsInvoker</UACExecutionLevel>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'!='true'">RequireAdministrator</UACExecutionLevel>
+      <UACExecutionLevel>AsInvoker</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -144,8 +153,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <OutputFile>$(OutDir)XiaoChuang.exe</OutputFile>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'=='true'">AsInvoker</UACExecutionLevel>
-      <UACExecutionLevel Condition="'$(SmokeTestAsInvoker)'!='true'">RequireAdministrator</UACExecutionLevel>
+      <UACExecutionLevel>AsInvoker</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -154,14 +162,19 @@
     <ClInclude Include="src\AppModel.h" />
     <ClInclude Include="src\Application.h" />
     <ClInclude Include="src\ConfigStore.h" />
+    <ClInclude Include="src\IniFile.h" />
     <ClInclude Include="src\CoreLogic.h" />
     <ClInclude Include="src\Diagnostics.h" />
+    <ClInclude Include="src\SupportCodes.h" />
     <ClInclude Include="src\HotkeyManager.h" />
     <ClInclude Include="src\InputGuard.h" />
     <ClInclude Include="src\LogStore.h" />
     <ClInclude Include="src\MediaBridge.h" />
+    <ClInclude Include="src\BrowserLayout.h" />
     <ClInclude Include="src\ThemeManager.h" />
     <ClInclude Include="src\WindowModeController.h" />
+    <ClInclude Include="src\HoleShape.h" />
+    <ClInclude Include="src\VisualHost.h" />
     <ClInclude Include="src\WebViewZoom.h" />
     <ClInclude Include="targetver.h" />
     <ClInclude Include="小窗.h" />
@@ -183,15 +196,26 @@
   <ItemGroup>
     <ClCompile Include="小窗.cpp" />
     <ClCompile Include="src\Application.cpp" />
+    <ClCompile Include="src\PopupLayout.cpp" />
     <ClCompile Include="src\ConfigStore.cpp" />
+    <ClCompile Include="src\IniFile.cpp" />
     <ClCompile Include="src\CoreLogic.cpp" />
     <ClCompile Include="src\Diagnostics.cpp" />
+    <ClCompile Include="src\SupportCodes.cpp" />
     <ClCompile Include="src\HotkeyManager.cpp" />
     <ClCompile Include="src\InputGuard.cpp" />
     <ClCompile Include="src\MediaBridge.cpp" />
     <ClCompile Include="src\ThemeManager.cpp" />
     <ClCompile Include="src\WindowModeController.cpp" />
   </ItemGroup>
+  <!-- Keep debug symbols locally without embedding the developer's paths in a release. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile><PreprocessorDefinitions>RESULT_DIAGNOSTICS_LEVEL=2;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <Link><AdditionalOptions>/PDBALTPATH:XiaoChuang.pdb %(AdditionalOptions)</AdditionalOptions></Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(LocalHostTest)'=='true'">
+    <ClCompile><PreprocessorDefinitions>XC_LOCAL_HOST_TEST;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="packages\Microsoft.Web.WebView2.1.0.4078.44\build\native\Microsoft.Web.WebView2.targets" Condition="Exists('packages\Microsoft.Web.WebView2.1.0.4078.44\build\native\Microsoft.Web.WebView2.targets')" />

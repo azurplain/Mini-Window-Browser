@@ -28,18 +28,19 @@ void WindowModeController::Initialize(HWND window, AppSettings* settings, RECT n
     // Startup restores the saved physical-monitor position, including any
     // deliberate overlap with the taskbar. Work-area clamping caused a jump
     // upward after closing a window snapped to the screen bottom.
-    normalRect_ = EnsureVisible(normalRect, false);
+    geometry_.normal = EnsureVisible(normalRect, false);
     chromeHeight_ = chromeHeight;
     contentBorder_ = contentBorder < 0 ? 0 : contentBorder;
     chromeVisibility_ = std::move(chromeVisibility);
     layoutCallback_ = std::move(layoutCallback);
     systemTray_ = settings ? settings->useSystemTray : false;
-    visibleMode_ = maximized ? WindowMode::Maximized : WindowMode::Normal;
-    ApplyVisibleMode(visibleMode_, true);
+    state_.visibleMode = maximized ? WindowMode::Maximized : WindowMode::Normal;
+    ApplyVisibleMode(state_.visibleMode, true);
 }
 
 void WindowModeController::Shutdown() {
     if (window_) KillTimer(window_, kImmersionTimerId);
+    holeShape_.Reset();
     window_ = nullptr;
     settings_ = nullptr;
     chromeVisibility_ = {};
@@ -47,22 +48,17 @@ void WindowModeController::Shutdown() {
 }
 
 WindowMode WindowModeController::Mode() const noexcept {
-    return hidden_ ? WindowMode::Hidden : visibleMode_;
+    return state_.hidden ? WindowMode::Hidden : state_.visibleMode;
 }
 
 void WindowModeController::ToggleMaximized() {
     if (!window_ || IsImmersive()) return;
-    if (visibleMode_ == WindowMode::Maximized) {
-        visibleMode_ = WindowMode::Normal;
-        ApplyVisibleMode(visibleMode_, true);
-        if (ShouldApplyVideoFullscreenFit(visibleMode_, webFullscreen_,
-                settings_ && settings_->autoFitVideoFullscreen, webFullscreenAspect_)) {
-            FitWebFullscreenAspect(webFullscreenAspect_);
-        }
-    } else {
-        UpdateNormalRectFromWindow();
-        visibleMode_ = WindowMode::Maximized;
-        ApplyVisibleMode(visibleMode_, true);
+    if (!IsSeamlessMaximized()) UpdateNormalRectFromWindow();
+    state_ = ReduceWindowState(state_, WindowEvent::ToggleMaximize, settings_->immersionStyle);
+    ApplyVisibleMode(state_.visibleMode, true);
+    if (ShouldApplyVideoFullscreenFit(state_.visibleMode, webFullscreen_,
+            settings_ && settings_->autoFitVideoFullscreen, webFullscreenAspect_)) {
+        FitWebFullscreenAspect(webFullscreenAspect_);
     }
 }
 
@@ -79,38 +75,34 @@ void WindowModeController::SetImmersion(bool enabled) {
         return;
     }
     if (enabled) {
-        returnFromImmersion_ = visibleMode_;
-        GetWindowRect(window_, &preImmersionRect_);
-        visibleMode_ = settings_ && settings_->immersionStyle == ImmersionStyle::AutoHide
-            ? WindowMode::ImmersionAutoHide : WindowMode::ImmersionHole;
-        ApplyVisibleMode(visibleMode_, true);
-    } else {
-        visibleMode_ = returnFromImmersion_;
-        if (visibleMode_ == WindowMode::Normal &&
-            preImmersionRect_.right > preImmersionRect_.left) {
-            normalRect_ = preImmersionRect_;
-        }
-        ApplyVisibleMode(visibleMode_, true);
+        // A minimized window's reported location is not a restore position.
+        if (IsIconic(window_) || !GetWindowRect(window_, &preImmersionRect_)) return;
+        if (state_.visibleMode == WindowMode::Normal) geometry_.Observe(preImmersionRect_);
     }
+    state_ = ReduceWindowState(state_, WindowEvent::ToggleImmersion, settings_->immersionStyle);
+    ApplyVisibleMode(state_.visibleMode, true);
 }
 
 void WindowModeController::SetHidden(bool hidden) {
-    if (!window_ || hidden_ == hidden) return;
-    hidden_ = hidden;
-    if (hidden_) {
-        KillTimer(window_, kImmersionTimerId);
+    if (!window_ || state_.hidden == hidden) return;
+    if (hidden) UpdateNormalRectFromWindow();
+    state_ = ReduceWindowState(state_, hidden ? WindowEvent::Hide : WindowEvent::Show, settings_->immersionStyle);
+    if (state_.hidden) {
+        RefreshImmersionTimer();
         ShowWindow(window_, SW_HIDE);
     } else {
+        const bool restore = restoreOnShow_ || IsSeamlessMaximized();
+        restoreOnShow_ = false;
         ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOWNOACTIVATE);
-        ApplyVisibleMode(visibleMode_, false);
-        ReassertTopmost();
+        ApplyVisibleMode(state_.visibleMode, restore);
     }
 }
 
 void WindowModeController::SetSystemTray(bool enabled) {
+    if (systemTray_ == enabled) return;
     systemTray_ = enabled;
     if (!window_ || IsImmersive()) return;
-    ApplyVisibleMode(visibleMode_, false);
+    ApplyVisibleMode(state_.visibleMode, false);
 }
 
 void WindowModeController::EnterWebFullscreen() {
@@ -122,13 +114,17 @@ void WindowModeController::EnterWebFullscreen() {
 void WindowModeController::LeaveWebFullscreen() {
     if (!window_ || !webFullscreen_) return;
     webFullscreen_ = false;
-    webFullscreenAspect_ = 0.0;
-    if (!videoFitActive_) return;
+    CancelVideoFit();
+}
 
-    videoFitActive_ = false;
-    normalRect_ = EnsureVisible(preVideoFitRect_, false);
-    if (visibleMode_ == WindowMode::Normal && !hidden_) {
-        ApplyVisibleMode(visibleMode_, true);
+void WindowModeController::CancelVideoFit() {
+    webFullscreenAspect_ = 0.0;
+    if (!window_ || !geometry_.video) return;
+    geometry_.video.reset();
+    geometry_.normal = EnsureVisible(geometry_.normal, false);
+    if (state_.visibleMode == WindowMode::Normal) {
+        if (state_.hidden || IsIconic(window_)) restoreOnShow_ = true;
+        else ApplyVisibleMode(state_.visibleMode, true);
     }
 }
 
@@ -136,16 +132,11 @@ void WindowModeController::FitWebFullscreenAspect(double aspectRatio) {
     if (!window_ || !webFullscreen_ || !std::isfinite(aspectRatio) ||
         aspectRatio <= 0.1 || aspectRatio >= 10.0) return;
     webFullscreenAspect_ = aspectRatio;
-    if (hidden_ || !ShouldApplyVideoFullscreenFit(visibleMode_, webFullscreen_,
+    if (state_.hidden || IsIconic(window_) || !ShouldApplyVideoFullscreenFit(state_.visibleMode, webFullscreen_,
             settings_ && settings_->autoFitVideoFullscreen, aspectRatio)) return;
 
     RECT current{};
     if (!GetWindowRect(window_, &current)) return;
-    if (!videoFitActive_) {
-        preVideoFitRect_ = current;
-        videoFitActive_ = true;
-    }
-
     const RECT monitor = CurrentMonitorRect(false);
     const RECT work = CurrentMonitorRect(true);
     const SIZE target = CalculateAspectFitWindowSize(
@@ -153,10 +144,10 @@ void WindowModeController::FitWebFullscreenAspect(double aspectRatio) {
         monitor.right - monitor.left, monitor.bottom - monitor.top);
     const RECT desired = PositionAspectFitRect(
         current, target, monitor, work, settings_ ? settings_->snapThreshold : 0);
-    SetWindowPos(window_, HWND_TOPMOST, desired.left, desired.top,
-                 desired.right - desired.left, desired.bottom - desired.top,
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-    if (layoutCallback_) layoutCallback_();
+    if (EqualRect(&desired, &current)) return;
+    if (SetWindowPos(window_, nullptr, desired.left, desired.top, desired.right - desired.left,
+                     desired.bottom - desired.top, SWP_NOACTIVATE | SWP_NOZORDER))
+        geometry_.Fit(current, desired);
 }
 
 bool WindowModeController::ConstrainWebFullscreenSizing(UINT sizingEdge, RECT* sizingRect) const {
@@ -175,7 +166,7 @@ bool WindowModeController::ConstrainWebFullscreenSizing(UINT sizingEdge, RECT* s
 }
 
 bool WindowModeController::RestoreMaximizedForDrag(POINT cursor) {
-    if (!window_ || hidden_ || visibleMode_ != WindowMode::Maximized) return false;
+    if (!window_ || state_.hidden || state_.visibleMode != WindowMode::Maximized) return false;
 
     RECT maximizedRect{};
     if (!GetWindowRect(window_, &maximizedRect)) return false;
@@ -183,86 +174,112 @@ bool WindowModeController::RestoreMaximizedForDrag(POINT cursor) {
     MONITORINFO monitorInfo{sizeof(monitorInfo)};
     if (!GetMonitorInfoW(monitor, &monitorInfo)) return false;
 
-    normalRect_ = CalculateRestoredDragRect(maximizedRect, normalRect_, cursor,
+    geometry_.video.reset();
+    geometry_.normal = CalculateRestoredDragRect(maximizedRect, geometry_.normal, cursor,
                                             monitorInfo.rcWork, chromeHeight_);
-    visibleMode_ = WindowMode::Normal;
-    ApplyVisibleMode(visibleMode_, true);
+    state_.visibleMode = WindowMode::Normal;
+    ApplyVisibleMode(state_.visibleMode, true);
     return true;
 }
 
 void WindowModeController::ApplyPresetGeometry(const RECT& normalRect, bool maximized) {
     if (!window_) return;
-    if (webFullscreen_) LeaveWebFullscreen();
-    if (IsImmersive()) SetImmersion(false);
+    webFullscreen_ = false;
+    webFullscreenAspect_ = 0;
+    geometry_.video.reset();
+    restoreOnShow_ = false;
     // Presets should retain valid screen-edge placement for the same reason.
-    normalRect_ = EnsureVisible(normalRect, false);
-    visibleMode_ = maximized ? WindowMode::Maximized : WindowMode::Normal;
-    ApplyVisibleMode(visibleMode_, true);
+    geometry_.normal = EnsureVisible(normalRect, false);
+    state_.visibleMode = maximized ? WindowMode::Maximized : WindowMode::Normal;
+    ApplyVisibleMode(state_.visibleMode, true);
 }
 
-void WindowModeController::UpdateNormalRectFromWindow() {
-    if (!window_ || visibleMode_ != WindowMode::Normal || hidden_ || IsIconic(window_)) return;
+void WindowModeController::UpdateNormalRectFromWindow(const RECT* dragStart) {
+    if (!window_ || state_.visibleMode != WindowMode::Normal || state_.hidden ||
+        restoreOnShow_ || IsIconic(window_)) return;
     RECT current{};
-    if (GetWindowRect(window_, &current)) {
-        normalRect_ = current;
-        if (videoFitActive_) {
-            // Once the user moves or snaps the auto-fitted video window, that new
-            // position becomes authoritative and must survive leaving fullscreen.
-            preVideoFitRect_ = current;
-            videoFitActive_ = false;
-        }
+    if (GetWindowRect(window_, &current) && !IsRectEmpty(&current))
+        geometry_.Observe(current, dragStart && !EqualRect(&current, dragStart));
+}
+
+void WindowModeController::ResumeGeometry() {
+    if (restoreOnShow_ && !state_.hidden && window_ && !IsIconic(window_)) {
+        restoreOnShow_ = false;
+        ApplyVisibleMode(state_.visibleMode, true);
+    }
+}
+
+void WindowModeController::RefreshDisplayGeometry() {
+    if (!window_) return;
+    geometry_.normal = EnsureVisible(geometry_.normal, false);
+    if (geometry_.video) geometry_.video = EnsureVisible(*geometry_.video, false);
+    if (IsImmersive()) preImmersionRect_ = IsRectEmpty(&preImmersionRect_)
+        ? geometry_.DisplayRect() : EnsureVisible(preImmersionRect_, false);
+    if (state_.hidden || IsIconic(window_)) {
+        restoreOnShow_ = true;
+    } else {
+        restoreOnShow_ = false;
+        ApplyVisibleMode(state_.visibleMode, true);
+    }
+}
+
+void WindowModeController::RefreshImmersionTimer() {
+    if (!window_ || !settings_) return;
+    const bool hole = state_.visibleMode == WindowMode::ImmersionHole;
+    const bool running = IsImmersive() && !state_.hidden && !IsIconic(window_) &&
+                         (!hole || settings_->holeRadius > 0);
+    const UINT interval = !running ? 0U : hole
+        ? static_cast<UINT>(std::clamp(settings_->holeRefreshMs, 10, 100)) : 50U;
+    if (interval == immersionInterval_) return;
+    if (interval) {
+        if (SetTimer(window_, kImmersionTimerId, interval, nullptr)) immersionInterval_ = interval;
+    } else {
+        KillTimer(window_, kImmersionTimerId);
+        immersionInterval_ = 0;
     }
 }
 
 void WindowModeController::OnImmersionTimer() {
-    if (!window_ || !settings_ || !IsImmersive() || hidden_) return;
+    if (!window_ || !settings_ || !IsImmersive() || state_.hidden || IsIconic(window_)) return;
     POINT cursor{};
     if (!GetCursorPos(&cursor)) return;
-    if (visibleMode_ == WindowMode::ImmersionHole) {
+    if (state_.visibleMode == WindowMode::ImmersionHole) {
         // Keep full cursor precision: rounding in v1.4.3 made the hole jump
         // in 4px steps and magnified the timer's visible lag.
         if (cursor.x == lastCursor_.x && cursor.y == lastCursor_.y) return;
         lastCursor_ = cursor;
         POINT client = cursor;
-        ScreenToClient(window_, &client);
         RECT bounds{};
-        GetClientRect(window_, &bounds);
-        const int radius = std::max(0, settings_->holeRadius);
-        const bool outside = radius == 0 || client.x + radius <= bounds.left ||
-            client.x - radius >= bounds.right || client.y + radius <= bounds.top ||
-            client.y - radius >= bounds.bottom;
-        if (outside) {
-            if (holeOutsideWindow_) return;
-            holeOutsideWindow_ = true;
-            SetWindowRgn(window_, nullptr, TRUE);
+        if (!ScreenToClient(window_, &client) || !GetClientRect(window_, &bounds)) {
+            InvalidateHoleGeometry();
             return;
         }
-        holeOutsideWindow_ = false;
-        HRGN full = CreateRectRgn(0, 0, bounds.right, bounds.bottom);
-        HRGN result = nullptr;
-        if (radius > 0) {
-            HRGN hole = CreateEllipticRgn(client.x - radius, client.y - radius,
-                                          client.x + radius, client.y + radius);
-            if (full && hole) {
-                result = CreateRectRgn(0, 0, 0, 0);
-                if (result) CombineRgn(result, full, hole, RGN_DIFF);
-            }
-            if (hole) DeleteObject(hole);
+        const int radius = std::max(0, settings_->holeRadius);
+        const auto next = ClassifyHole(bounds, client, radius);
+        if (!HoleNeedsUpdate(coverage_, next)) return;
+        if (next == HoleCoverage::Outside) {
+            ClearRegion();
+            if (coverage_ != HoleCoverage::Outside) InvalidateHoleGeometry();
+            return;
         }
-        if (!result) result = full;
-        else if (full) DeleteObject(full);
-        if (!result) return;
+        HRGN result = next == HoleCoverage::Full ? CreateRectRgn(0, 0, 0, 0)
+                                                 : holeShape_.Cut(bounds, client, radius);
+        if (!result) {
+            InvalidateHoleGeometry();
+            return;
+        }
         // TRUE redraws the changed window region. Do not queue an additional
         // full-frame/all-children redraw for every mouse movement.
         if (!SetWindowRgn(window_, result, TRUE)) {
             DeleteObject(result);
-        }
+            lastCursor_ = {LONG_MIN, LONG_MIN};
+        } else coverage_ = next;
         return;
     }
 
     CURSORINFO cursorInfo{sizeof(cursorInfo)};
-    const bool cursorVisible = GetCursorInfo(&cursorInfo) &&
-        (cursorInfo.flags & CURSOR_SHOWING) != 0;
+    if (!GetCursorInfo(&cursorInfo)) return;
+    const bool cursorVisible = (cursorInfo.flags & CURSOR_SHOWING) != 0;
     RECT windowRect{};
     GetWindowRect(window_, &windowRect);
     const bool candidate = cursorVisible && PtInRect(&windowRect, cursor) != FALSE;
@@ -271,14 +288,15 @@ void WindowModeController::OnImmersionTimer() {
         hoverCandidate_ = candidate;
         hoverCandidateSince_ = now;
     }
-    if (hoverApplied_ != hoverCandidate_ && now - hoverCandidateSince_ >= 80) {
+    if (hoverApplied_ != hoverCandidate_ && now - hoverCandidateSince_ >= 80)
         hoverApplied_ = hoverCandidate_;
-        SetLayeredWindowAttributes(window_, 0, hoverApplied_ ? 0 : ConfiguredAlpha(), LWA_ALPHA);
-    }
+    UpdateAlpha(); // Cached, retries only failed writes or changed alpha.
 }
 
 void WindowModeController::ReassertTopmost() const {
-    if (!window_ || hidden_) return;
+    if (!window_ || state_.hidden || IsIconic(window_)) return;
+    if ((GetWindowLongPtrW(window_, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+        (GetForegroundWindow() == window_ || !GetWindow(window_, GW_HWNDPREV))) return;
     const HWND activePopup = GetLastActivePopup(window_);
     if (activePopup && activePopup != window_ && IsWindowVisible(activePopup)) return;
     const HWND foreground = GetForegroundWindow();
@@ -290,7 +308,7 @@ void WindowModeController::ReassertTopmost() const {
 
 void WindowModeController::SnapMovingRect(RECT* movingRect, bool controlHeld) const {
     if (!window_ || !settings_ || !movingRect || controlHeld || settings_->snapThreshold <= 0 ||
-        visibleMode_ != WindowMode::Normal) return;
+        state_.visibleMode != WindowMode::Normal) return;
     HMONITOR monitor = MonitorFromRect(movingRect, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return;
@@ -315,29 +333,23 @@ void WindowModeController::RefreshVisualState() {
     if (!IsImmersive()) return;
     const WindowMode desired = settings_ && settings_->immersionStyle == ImmersionStyle::AutoHide
         ? WindowMode::ImmersionAutoHide : WindowMode::ImmersionHole;
-    if (desired != visibleMode_) {
-        visibleMode_ = desired;
-        ClearRegionAndOpacity();
-        ApplyVisibleMode(visibleMode_, false);
+    if (desired != state_.visibleMode) {
+        state_.visibleMode = desired;
+        ClearRegion();
+        ApplyVisibleMode(state_.visibleMode, false);
         return;
     }
-    if (visibleMode_ == WindowMode::ImmersionHole) {
-        lastCursor_ = {LONG_MIN, LONG_MIN};
-        holeOutsideWindow_ = false;
-        SetLayeredWindowAttributes(window_, 0, ConfiguredAlpha(), LWA_ALPHA);
+    UpdateAlpha();
+    if (state_.visibleMode == WindowMode::ImmersionHole) {
+        InvalidateHoleGeometry();
         OnImmersionTimer();
-        // SetTimer with the same ID updates the interval immediately when edited.
-        if (!hidden_) SetTimer(window_, kImmersionTimerId,
-                              static_cast<UINT>(std::clamp(settings_->holeRefreshMs, 10, 100)), nullptr);
-    } else {
-        SetLayeredWindowAttributes(window_, 0, hoverApplied_ ? 0 : ConfiguredAlpha(), LWA_ALPHA);
+        RefreshImmersionTimer();
     }
-    ReassertTopmost();
 }
 
 void WindowModeController::RefreshFrameAppearance() const {
     if (!window_) return;
-    const bool normalFrame = visibleMode_ == WindowMode::Normal && !IsImmersive();
+    const bool normalFrame = state_.visibleMode == WindowMode::Normal && !IsImmersive();
     const DWMNCRENDERINGPOLICY nonClientPolicy = normalFrame
         ? DWMNCRP_ENABLED : DWMNCRP_DISABLED;
     DwmSetWindowAttribute(window_, DWMWA_NCRENDERING_POLICY,
@@ -351,85 +363,65 @@ void WindowModeController::RefreshFrameAppearance() const {
 
 void WindowModeController::ApplyVisibleMode(WindowMode mode, bool restoreGeometry) {
     if (!window_ || !settings_) return;
-    KillTimer(window_, kImmersionTimerId);
-    const bool immersive = mode == WindowMode::ImmersionHole || mode == WindowMode::ImmersionAutoHide;
+    const auto presentation = PresentWindow(mode, settings_->autoHideOpacityPercent, false);
+    const bool immersive = presentation.clickThrough;
     const DWORD baseExStyle = WS_EX_TOPMOST | (systemTray_ ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW);
     const DWORD style = mode == WindowMode::Normal ? kNormalStyle : kPopupStyle;
     const DWORD exStyle = immersive
         ? baseExStyle | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
         : baseExStyle;
-    ApplyStyle(style, exStyle);
-    RefreshFrameAppearance();
+    const bool changed = ApplyStyle(style, exStyle);
+    if (changed) RefreshFrameAppearance();
 
-    UINT positionFlags = SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
-    if (immersive) {
-        if (restoreGeometry) {
-            // Immersion keeps whatever the page viewport was before the switch,
-            // so the border only applies when the source window owned one: a
-            // seamless-maximized window is full-bleed and must not be trimmed.
-            const int sourceBorder = returnFromImmersion_ == WindowMode::Normal
-                ? contentBorder_ : 0;
-            const RECT rect = CalculateImmersionRect(
-                preImmersionRect_, CurrentMonitorRect(false), chromeHeight_,
-                sourceBorder, settings_->snapThreshold);
-            SetWindowPos(window_, HWND_TOPMOST, rect.left, rect.top,
-                         rect.right - rect.left, rect.bottom - rect.top,
-                         positionFlags);
+    RECT current{};
+    GetWindowRect(window_, &current);
+    RECT target = current;
+    if (restoreGeometry) {
+        if (immersive) {
+            const int border = state_.returnFromImmersion == WindowMode::Normal ? contentBorder_ : 0;
+            target = CalculateImmersionRect(preImmersionRect_, CurrentMonitorRect(false),
+                                            chromeHeight_, border, settings_->snapThreshold);
         } else {
-            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                         positionFlags | SWP_NOMOVE | SWP_NOSIZE);
+            target = mode == WindowMode::Maximized ? CurrentMonitorRect(true) : geometry_.DisplayRect();
         }
-        if (chromeVisibility_) chromeVisibility_(false);
+    }
+    UINT flags = SWP_NOACTIVATE;
+    if (changed) flags |= SWP_FRAMECHANGED;
+    if (!state_.hidden && !IsWindowVisible(window_)) flags |= SWP_SHOWWINDOW;
+    if (current.left == target.left && current.top == target.top) flags |= SWP_NOMOVE;
+    const int width = target.right - target.left, height = target.bottom - target.top;
+    if (width == current.right - current.left && height == current.bottom - current.top)
+        flags |= SWP_NOSIZE;
+    if (changed || !EqualRect(&target, &current) || (flags & SWP_SHOWWINDOW))
+        SetWindowPos(window_, HWND_TOPMOST, target.left, target.top, width, height, flags);
+    else if (!state_.hidden) ReassertTopmost();
+
+    if (mode != WindowMode::ImmersionHole) {
+        holeShape_.Reset();
+        ClearRegion();
+    }
+    if (chromeVisibility_) chromeVisibility_(presentation.chrome);
+    if (immersive) {
         lastCursor_ = {LONG_MIN, LONG_MIN};
         hoverApplied_ = hoverCandidate_ = false;
         hoverCandidateSince_ = GetTickCount64();
-        SetLayeredWindowAttributes(window_, 0, ConfiguredAlpha(), LWA_ALPHA);
+        UpdateAlpha();
     } else {
-        if (mode == WindowMode::Maximized) {
-            if (restoreGeometry) {
-                const RECT work = CurrentMonitorRect(true);
-                SetWindowPos(window_, HWND_TOPMOST, work.left, work.top,
-                             work.right - work.left, work.bottom - work.top,
-                             positionFlags);
-            } else {
-                SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                             positionFlags | SWP_NOMOVE | SWP_NOSIZE);
-            }
-        } else {
-            if (restoreGeometry) {
-                const RECT target = normalRect_;
-                SetWindowPos(window_, HWND_TOPMOST, target.left, target.top,
-                             target.right - target.left, target.bottom - target.top,
-                             positionFlags);
-            } else {
-                SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                             positionFlags | SWP_NOMOVE | SWP_NOSIZE);
-            }
-        }
-        if (chromeVisibility_) chromeVisibility_(true);
-        ClearRegionAndOpacity();
+        appliedAlpha_ = -1;
     }
     if (layoutCallback_) layoutCallback_();
-    if (immersive && !hidden_) {
-        OnImmersionTimer();
-        // Restore the smooth ~60Hz hole tracking from v1.3. Auto-hide has a
-        // separate hover debounce and does not need this higher frequency.
-        SetTimer(window_, kImmersionTimerId,
-                 mode == WindowMode::ImmersionHole
-                     ? static_cast<UINT>(std::clamp(settings_->holeRefreshMs, 10, 100)) : 50U,
-                 nullptr);
-    }
-    RedrawWindow(window_, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    ReassertTopmost();
+    if (immersive && !state_.hidden) OnImmersionTimer();
+    RefreshImmersionTimer();
+    if (changed) RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
 }
 
-void WindowModeController::ApplyStyle(DWORD style, DWORD exStyle) const {
-    if ((GetWindowLongPtrW(window_, GWL_STYLE) & WS_VISIBLE) != 0) {
-        style |= WS_VISIBLE;
-    }
-    SetWindowLongPtrW(window_, GWL_STYLE, static_cast<LONG_PTR>(style));
-    SetWindowLongPtrW(window_, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle));
+bool WindowModeController::ApplyStyle(DWORD style, DWORD exStyle) const {
+    const DWORD old = static_cast<DWORD>(GetWindowLongPtrW(window_, GWL_STYLE));
+    const DWORD oldEx = static_cast<DWORD>(GetWindowLongPtrW(window_, GWL_EXSTYLE));
+    style |= old & (WS_VISIBLE | WS_DISABLED | WS_MINIMIZE);
+    if (old != style) SetWindowLongPtrW(window_, GWL_STYLE, static_cast<LONG_PTR>(style));
+    if (oldEx != exStyle) SetWindowLongPtrW(window_, GWL_EXSTYLE, static_cast<LONG_PTR>(exStyle));
+    return old != style || oldEx != exStyle;
 }
 
 RECT WindowModeController::CurrentMonitorRect(bool workArea) const {
@@ -439,17 +431,16 @@ RECT WindowModeController::CurrentMonitorRect(bool workArea) const {
     return workArea ? info.rcWork : info.rcMonitor;
 }
 
-BYTE WindowModeController::ConfiguredAlpha() const {
-    if (!settings_) return 255;
-    if (visibleMode_ == WindowMode::ImmersionHole) return 255;
-    const int percent = settings_->autoHideOpacityPercent;
-    return static_cast<BYTE>(std::clamp((percent * 255 + 50) / 100, 0, 255));
+void WindowModeController::UpdateAlpha() {
+    const BYTE alpha = PresentWindow(state_.visibleMode, settings_->autoHideOpacityPercent,
+                                     hoverApplied_, settings_->hoverOpacityPercent).alpha;
+    if (appliedAlpha_ != alpha && SetLayeredWindowAttributes(window_, 0, alpha, LWA_ALPHA))
+        appliedAlpha_ = alpha;
 }
 
-void WindowModeController::ClearRegionAndOpacity() const {
-    if (!window_) return;
-    SetWindowRgn(window_, nullptr, TRUE);
-    SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA);
+void WindowModeController::ClearRegion() {
+    if (coverage_ != HoleCoverage::Outside && SetWindowRgn(window_, nullptr, TRUE))
+        coverage_ = HoleCoverage::Outside;
 }
 
 RECT WindowModeController::EnsureVisible(RECT rect, bool useWorkArea) const {

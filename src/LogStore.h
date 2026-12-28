@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -42,7 +43,7 @@ public:
         CleanupLocked();
     }
 
-    void Write(std::string_view event, std::string_view fields = {}) {
+    bool Write(std::string_view event, std::string_view fields = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         try {
             SYSTEMTIME utc{};
@@ -58,26 +59,50 @@ public:
                 CleanupLocked();
                 cleanupDate_ = today;
             }
-            if (!EnsureDirectory()) return;
+            if (!EnsureDirectory()) return false;
             const auto path = directory_ / (L"XiaoChuang-" + today + L".log");
             std::error_code error;
             const auto size = std::filesystem::file_size(path, error);
             // Protect users against runaway logs if a bug repeats an event.
             // Geometry diagnostics are event-based, but allow extra headroom
             // before stopping writes while keeping a strict per-day file cap.
-            if (!error && size >= 16 * 1024 * 1024) return;
+            constexpr std::uintmax_t dailyLimit = 16 * 1024 * 1024;
+            std::string record = std::string(stamp) + " pid=" + std::to_string(GetCurrentProcessId()) +
+                " tid=" + std::to_string(GetCurrentThreadId()) + " ";
+            record.append(event);
+            if (!fields.empty()) record.append(" ").append(fields);
+            if (record.find_first_of("\r\n") != std::string::npos) return false;
+            record.append("\r\n");
+            if (record.size() > dailyLimit || (!error && size > dailyLimit - record.size())) return false;
             std::ofstream file(path, std::ios::binary | std::ios::app);
-            if (!file) return;
-            file << stamp << " pid=" << GetCurrentProcessId()
-                 << " tid=" << GetCurrentThreadId() << " " << event;
-            if (!fields.empty()) file << " " << fields;
-            file << "\r\n";
+            if (!file) return false;
+            file.write(record.data(), static_cast<std::streamsize>(record.size()));
+            file.close();
+            return !file.fail();
         } catch (...) {
-            // Logging is best effort and must never crash or block startup.
+            // Reporting a failure must never prevent the app from starting.
+            return false;
         }
     }
 
 private:
+    static bool IsDailyLog(std::wstring_view name) {
+        if (name.size() != 25 || !name.starts_with(L"XiaoChuang-") || !name.ends_with(L".log") ||
+            name[15] != L'-' || name[18] != L'-') return false;
+        const auto number = [](std::wstring_view digits) {
+            int value = 0;
+            for (const auto ch : digits) {
+                if (ch < L'0' || ch > L'9') return 0;
+                value = value * 10 + ch - L'0';
+            }
+            return value;
+        };
+        const int year = number(name.substr(11, 4));
+        const auto month = static_cast<unsigned>(number(name.substr(16, 2)));
+        const auto day = static_cast<unsigned>(number(name.substr(19, 2)));
+        return year > 0 && (std::chrono::year{year} / month / day).ok();
+    }
+
     void CleanupLocked() {
         if (!cleanupEnabled_) return;
         try {
@@ -91,8 +116,7 @@ private:
                 if (!entry.is_regular_file(error) || error) { error.clear(); continue; }
                 const auto name = entry.path().filename().wstring();
                 // Only own daily log files, never user-provided files.
-                if (name.size() != 25 || name.compare(0, 11, L"XiaoChuang-") != 0 ||
-                    name.compare(21, 4, L".log") != 0) continue;
+                if (!IsDailyLog(name)) continue;
                 const auto modified = entry.last_write_time(error);
                 if (error) { error.clear(); continue; }
                 if (modified < cutoff) {

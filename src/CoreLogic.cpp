@@ -3,8 +3,99 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
+#include <cerrno>
+#include <cwchar>
 
 namespace xiaochuang {
+
+void LastClosedTabs::Capture(const std::vector<TabData>& tabs, int active, int closeOne, int keep,
+                             const std::wstring& home) {
+    entries.clear();
+    preferred = closeOne >= 0 ? closeOne : active;
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+        if (i == keep || (closeOne >= 0 && i != closeOne)) continue;
+        entries.push_back({i, tabs[i]});
+    }
+    replacement = entries.size() == tabs.size() ? home : L"";
+}
+
+int LastClosedTabs::Restore(std::vector<TabData>& tabs, int current) {
+    if (entries.empty()) return current;
+    if (!replacement.empty() && tabs.size() == 1 && tabs[0].url == replacement) tabs.clear();
+    int active = current;
+    for (auto& item : entries) {
+        const int pos = std::min(item.position, static_cast<int>(tabs.size()));
+        if (pos <= active) ++active;
+        if (item.position == preferred) active = pos;
+        tabs.insert(tabs.begin() + pos, std::move(item.tab));
+    }
+    entries.clear();
+    replacement.clear();
+    return std::clamp(active, 0, static_cast<int>(tabs.size()) - 1);
+}
+
+BrowserCommand LocalBrowserCommand(UINT key, UINT modifiers,
+                                    const std::array<HotkeyBinding, kHotkeyCount>& bindings) {
+    if (modifiers != MOD_CONTROL && modifiers != (MOD_CONTROL | MOD_SHIFT)) return BrowserCommand::None;
+    for (const auto& binding : bindings) {
+        if (binding.enabled && binding.virtualKey == key && (binding.modifiers & ~MOD_NOREPEAT) == modifiers)
+            return BrowserCommand::None;
+    }
+    const bool shift = (modifiers & MOD_SHIFT) != 0;
+    if (key == VK_TAB) return shift ? BrowserCommand::Previous : BrowserCommand::Next;
+    if (key == 'T') return shift ? BrowserCommand::Reopen : BrowserCommand::NewTab;
+    if (key == 'W' && !shift) return BrowserCommand::CloseTab;
+    if (key == 'L' && !shift) return BrowserCommand::Address;
+    return BrowserCommand::None;
+}
+
+void NavigationTracker::Requested(std::wstring key) {
+    // Multiple calls to Navigate can precede the first NavigationStarting.
+    // Do not let that earlier start usurp the tab the user now sees.
+    if (awaitingStart && !pending_.empty() && pending_ != key) {
+        if (superseded_.size() == 16) superseded_.erase(superseded_.begin());
+        superseded_.push_back(std::move(pending_));
+    }
+    ++revision;
+    pending_ = std::move(key);
+    awaitingStart = true;
+    provisional = true;
+}
+
+bool NavigationTracker::Started(UINT64 id, bool redirect, const std::wstring& key) {
+    if (redirect) return Accepts(id);
+    if (awaitingStart && id && id == current) return false;
+    if (awaitingStart && key != pending_ &&
+        std::find(superseded_.begin(), superseded_.end(), key) != superseded_.end()) return false;
+    if (!awaitingStart && id != current) ++revision;
+    current = id;
+    awaitingStart = false;
+    provisional = true;
+    pending_.clear();
+    superseded_.clear();
+    return true;
+}
+
+bool NavigationTracker::SameDocument(const std::wstring& key) {
+    // Fragment-only navigation can raise SourceChanged without ever raising
+    // NavigationStarting or assigning another navigation ID.
+    if (!awaitingStart) return !provisional;
+    if (key.empty() || pending_.empty()) return false;
+    if (key != pending_) {
+        const auto hash = pending_.find(L'#');
+        if (hash == std::wstring::npos || key.substr(0, key.find(L'#')) != pending_.substr(0, hash) ||
+            std::find(superseded_.begin(), superseded_.end(), key) != superseded_.end()) return false;
+    }
+    ClearPending();
+    return true;
+}
+
+void NavigationTracker::ClearPending() {
+    awaitingStart = false;
+    provisional = false;
+    pending_.clear();
+    superseded_.clear();
+}
 
 WindowStateSnapshot ReduceWindowState(WindowStateSnapshot state, WindowEvent event,
                                       ImmersionStyle immersionStyle) {
@@ -20,10 +111,10 @@ WindowStateSnapshot ReduceWindowState(WindowStateSnapshot state, WindowEvent eve
         else if (state.visibleMode == WindowMode::Maximized) state.visibleMode = WindowMode::Normal;
         break;
     case WindowEvent::ToggleImmersion:
-        if (state.visibleMode == WindowMode::ImmersionHole ||
-            state.visibleMode == WindowMode::ImmersionAutoHide) {
-            state.visibleMode = WindowMode::Normal;
+        if (state.Immersive()) {
+            state.visibleMode = state.returnFromImmersion;
         } else {
+            state.returnFromImmersion = state.visibleMode;
             state.visibleMode = immersionStyle == ImmersionStyle::Hole
                 ? WindowMode::ImmersionHole : WindowMode::ImmersionAutoHide;
         }
@@ -99,6 +190,17 @@ std::vector<MouseButtonTransition> DecodeRawMouseButtons(std::uint16_t buttonFla
     return transitions;
 }
 
+bool IsImeClassName(std::wstring className) {
+    std::transform(className.begin(), className.end(), className.begin(),
+        [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+    if (className.find(L"candidate") != std::wstring::npos ||
+        className.find(L"cicero") != std::wstring::npos) return true;
+    // "Runtime" and "Time" in unrelated windows are not IME indicators.
+    for (auto pos = className.find(L"ime"); pos != std::wstring::npos; pos = className.find(L"ime", pos + 3))
+        if (!pos || className[pos - 1] != L't') return true;
+    return false;
+}
+
 bool IsEditableClassName(std::wstring className) {
     std::transform(className.begin(), className.end(), className.begin(),
         [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
@@ -147,19 +249,27 @@ bool IsUsableTextCaret(const RECT& caretRect, const RECT& clientRect,
         caretRect.top >= clientRect.top && caretRect.bottom <= clientRect.bottom;
 }
 
-bool IsHoleMaskColumnTransparent(int coordinate, int transparencyPercent) {
-    transparencyPercent = std::clamp(transparencyPercent, 0, 100);
-    if (transparencyPercent == 0) return false;
-    if (transparencyPercent == 100) return true;
-    const int normalized = ((coordinate % 100) + 100) % 100;
-    return (normalized * 37) % 100 < transparencyPercent;
+HoleCoverage ClassifyHole(const RECT& bounds, POINT center, int radius) {
+    if (radius <= 0) return HoleCoverage::Outside;
+    const double x = center.x, y = center.y, r = radius;
+    if (x + r <= bounds.left || x - r >= bounds.right ||
+        y + r <= bounds.top || y - r >= bounds.bottom) return HoleCoverage::Outside;
+    // Give GDI the boundary pixels. Only skip the region operation when a
+    // two-pixel margin makes the result independent of ellipse rasterization.
+    const double dx = std::max({0.0, bounds.left - x, x - bounds.right});
+    const double dy = std::max({0.0, bounds.top - y, y - bounds.bottom});
+    if (dx * dx + dy * dy >= (r + 2) * (r + 2)) return HoleCoverage::Outside;
+    const double farX = std::max(x - bounds.left, bounds.right - x);
+    const double farY = std::max(y - bounds.top, bounds.bottom - y);
+    if (r > 2 && farX * farX + farY * farY <= (r - 2) * (r - 2)) return HoleCoverage::Full;
+    return HoleCoverage::Partial;
 }
 
 std::wstring TrimWhitespace(std::wstring value) {
     const auto first = std::find_if_not(value.begin(), value.end(),
-        [](wchar_t character) { return std::iswspace(character) != 0; });
+        [](wchar_t character) { return std::iswspace(character) != 0 || character == L'\u3000' || character == L'\u00a0'; });
     const auto last = std::find_if_not(value.rbegin(), value.rend(),
-        [](wchar_t character) { return std::iswspace(character) != 0; }).base();
+        [](wchar_t character) { return std::iswspace(character) != 0 || character == L'\u3000' || character == L'\u00a0'; }).base();
     if (first >= last) return {};
     return std::wstring(first, last);
 }
@@ -296,11 +406,39 @@ RECT ConstrainAspectSizingRect(RECT proposedRect, UINT sizingEdge, int chromeHei
     return proposedRect;
 }
 
+bool MatchesLibraryFilter(const std::wstring& value, const std::wstring& query) {
+    if (query.empty()) return true;
+    if (query.size() > value.size()) return false;
+    return FindStringOrdinal(FIND_FROMSTART, value.data(), static_cast<int>(value.size()),
+                             query.data(), static_cast<int>(query.size()), TRUE) >= 0;
+}
+
+int SelectionAfterRemoval(int selected, int removed) {
+    if (removed < 0 || selected < removed) return selected;
+    return selected == removed ? -1 : selected - 1;
+}
+
+int ParseSettingNumber(const std::wstring& text, int fallback) {
+    const auto value = TrimWhitespace(text);
+    if (value.empty()) return fallback;
+    wchar_t* end = nullptr;
+    errno = 0;
+    const long number = std::wcstol(value.c_str(), &end, 10);
+    if (errno == ERANGE || end != value.c_str() + value.size()) return fallback;
+    return static_cast<int>(number);
+}
+
 bool IsSupportedWebNavigationUrl(std::wstring url) {
-    std::transform(url.begin(), url.end(), url.begin(),
-        [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
-    return url.starts_with(L"https://") || url.starts_with(L"http://") ||
-        url.starts_with(L"file://") || url == L"about:blank";
+    if (url.find_first_of(L"\r\n\t") != std::wstring::npos || url.find(L'\0') != std::wstring::npos) return false;
+    if (_wcsicmp(url.c_str(), L"about:blank") == 0) return true;
+    if (_wcsnicmp(url.c_str(), L"file://", 7) == 0) return url.size() > 7;
+    const size_t start = _wcsnicmp(url.c_str(), L"https://", 8) == 0 ? 8 :
+                         _wcsnicmp(url.c_str(), L"http://", 7) == 0 ? 7 : 0;
+    if (!start || url.size() <= start) return false;
+    // Reject obvious paste errors. Let WebView2 handle the full URL grammar.
+    const auto end = url.find_first_of(L"/?#", start);
+    const auto authority = std::wstring_view(url).substr(start, end - start);
+    return !authority.empty() && authority.find_first_of(L" \u3000") == std::wstring_view::npos;
 }
 
 RECT CalculateImmersionRect(const RECT& normalRect, const RECT& monitorRect,

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src 'self' file: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>小窗 · 离线对照</title>
+<style>
+:root{color-scheme:light dark;--page:#f1f3f9;--card:#fff;--ink:#18223b;--sub:#4e5c78;--line:#d9deeb;--tint:#eceefe;--brand:#3d49c8;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--page:#151822;--card:#1d2130;--ink:#f3f5ff;--sub:#bac2da;--line:#3b4157;--tint:#2c3150;--brand:#aab4ff;--on:#121832}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;color:var(--ink);background:var(--page)}
+main{max-width:1140px;margin:auto;padding:clamp(8px,2vw,22px)}
+header,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:12px}
+h1,h2,p{margin:0}
+h1{font-size:19px;letter-spacing:.03em;display:flex;align-items:center;gap:9px}
+h1::before{content:"";display:block;width:19px;height:14px;border:2px solid var(--brand);box-shadow:inset 0 3px 0 var(--brand);border-radius:5px}
+h2{font-size:15px}
+p,output,small{color:var(--sub);font-size:13px;overflow-wrap:anywhere}
+main>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(235px,29%);gap:14px}
+section{display:flex;flex-direction:column;gap:12px;min-width:0;align-self:start;padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
+button,input,.file{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);padding:6px 11px;border-radius:8px}
+button,.file{cursor:pointer;max-width:100%;font-weight:500}
+button:hover,.file:hover{background:var(--tint)}
+button[aria-pressed="true"],#read{background:var(--brand);color:var(--on);border-color:var(--brand)}
+button:disabled,#read:disabled{color:var(--sub);background:var(--page);border-color:var(--line);cursor:default}
+:focus-visible,.file:focus-within{outline:3px solid var(--brand);outline-offset:3px}
+.file{position:relative;overflow:hidden}
+.file input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+#typing{width:100%;min-width:0}
+#stage{position:relative;background:#808080;aspect-ratio:16/9;overflow:hidden;border-radius:9px}
+#stage:fullscreen{width:100vw;height:100vh;border-radius:0}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#status{min-height:1.6em}
+#result{padding:12px;border-radius:8px;background:var(--tint);color:var(--ink);font-variant-numeric:tabular-nums}
+hr{border:0;border-top:1px solid var(--line);width:100%;margin:1px 0}
+.tag{border-radius:6px;padding:3px 8px;color:var(--brand);background:var(--tint);font-size:12px}
+@media(max-width:760px){main>div{grid-template-columns:minmax(0,1fr)}section{padding:10px;gap:9px}}
+@media(max-width:350px){button,.file{padding:5px 8px}.row{gap:6px}h1{font-size:16px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>小窗离线对照</h1><span class="tag">本地素材 · 按需读取</span></header>
+<div>
+<section aria-label="对照画面">
+<div class="row" role="group" aria-label="选择画面">
+<button id="slow" aria-pressed="false">30 FPS</button>
+<button id="fast" aria-pressed="false">60 FPS</button>
+<button id="red" aria-pressed="false">纯红</button>
+<button id="gray" aria-pressed="true">中灰</button>
+<button id="full">全屏</button>
+</div>
+<div id="stage"><video id="video" muted loop controls playsinline hidden preload="none"></video></div>
+<p id="status" role="status">中灰色块。进入沉浸后，观察中央和四角是否均匀。</p>
+<div class="row"><label class="file">选本机视频<input id="file" type="file" accept="video/*" aria-label="选本机视频"></label><small>仅在本页播放，不上传。</small></div>
+</section>
+<section aria-label="手动检查">
+<h2>播放器计数</h2>
+<output id="result" aria-live="polite">播放视频后，先记录起点，再读取变化。</output>
+<div class="row">
+<button id="start" disabled>记录起点</button>
+<button id="read" disabled>读取变化</button>
+</div>
+<p>上方帧率为片源规格。帧数来自播放器，不能代表屏幕实际显示帧率。</p>
+<hr>
+<h2><label for="typing">输入法与快捷键</label></h2>
+<input id="typing" type="text" spellcheck="false" autocomplete="off" placeholder="试试中文和快捷键">
+<p>启用输入保护后，检查打字时是否误触快捷键。点击空白处，再看是否恢复。</p>
+<hr>
+<p>对照两版时，保持相同窗口大小、缩放和沉浸参数。全屏后按 Esc 返回。</p>
+</section>
+</div>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const video = byId('video'), stage = byId('stage'), statusText = byId('status');
+const startButton = byId('start'), readButton = byId('read'), result = byId('result');
+const choices = ['slow','fast','red','gray'];
+let serial = 0, localFile = '', anchor = null;
+function resetSample() {
+    anchor = null;
+    startButton.disabled = video.hidden || video.readyState < 2 || !!video.error;
+    readButton.disabled = true;
+    result.textContent = video.hidden ? '选择视频后可记录帧数。' : '播放后记录起点，再读取变化。';
+}
+function release() {
+    ++serial;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    if (localFile) URL.revokeObjectURL(localFile);
+    localFile = '';
+}
+function choose(id, file) {
+    release();
+    for (const key of choices) byId(key).setAttribute('aria-pressed', String(id === key));
+    video.hidden = id === 'red' || id === 'gray';
+    resetSample();
+    if (video.hidden) {
+        stage.style.backgroundColor = id === 'red' ? '#ff0000' : '#808080';
+        statusText.textContent = (id === 'red' ? '纯红' : '中灰') + '色块。进入沉浸后，观察中央和四角是否均匀。';
+        return;
+    }
+    const ticket = serial;
+    if (file) localFile = URL.createObjectURL(file);
+    video.src = localFile || (id === 'slow' ? '30.mp4' : '60.mp4');
+    statusText.textContent = file ? '本机视频 · 默认静音' : '1280 × 720 · ' + (id === 'slow' ? '30' : '60') + ' FPS 片源 · 静音循环';
+    video.play().catch(() => {
+        if (ticket === serial && !video.error) statusText.textContent = '请在播放控件上按播放。';
+    });
+}
+function sample() {
+    try {
+        const q = video.getVideoPlaybackQuality();
+        if (![q.totalVideoFrames, q.droppedVideoFrames].every(n => Number.isSafeInteger(n) && n >= 0) ||
+            q.droppedVideoFrames > q.totalVideoFrames) return null;
+        return { total:q.totalVideoFrames, dropped:q.droppedVideoFrames };
+    } catch { return null; }
+}
+function measure(begin) {
+    const now = video.hidden || video.readyState < 2 || video.error ? null : sample();
+    if (!now) {
+        resetSample();
+        result.textContent = '当前播放器未提供可用计数。';
+    } else if (begin) {
+        anchor = now;
+        readButton.disabled = false;
+        result.textContent = '起点已记录。经过一段播放后点击“读取变化”。';
+    } else if (!anchor || now.total < anchor.total || now.dropped < anchor.dropped ||
+               now.dropped - anchor.dropped > now.total - anchor.total) {
+        resetSample();
+        result.textContent = '播放器计数已重置，请重新记录起点。';
+    } else {
+        result.textContent = '从起点至今共 ' + (now.total - anchor.total) + ' 帧，丢帧 ' + (now.dropped - anchor.dropped) + '。';
+    }
+}
+for (const key of choices) byId(key).onclick = () => choose(key);
+byId('file').onchange = event => {
+    const file = event.target.files[0];
+    if (file) choose('local', file);
+    event.target.value = '';
+};
+video.onloadeddata = () => { if (!video.hidden && video.readyState >= 2) resetSample(); };
+video.onerror = () => {
+    if (!video.hidden && video.error) {
+        resetSample();
+        statusText.textContent = '无法播放。检查素材是否在同一目录，或用“选本机视频”手动选择。';
+    }
+};
+startButton.onclick = () => measure(true);
+readButton.onclick = () => measure(false);
+byId('full').onclick = async () => {
+    try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else await (video.hidden ? stage : video).requestFullscreen();
+    } catch { statusText.textContent = '当前无法切换全屏，请稍后再试。'; }
+};
+window.addEventListener('pagehide', event => { if (!event.persisted) release(); });
+</script>
+</body>
+</html>

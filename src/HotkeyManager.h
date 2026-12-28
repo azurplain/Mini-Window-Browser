@@ -21,6 +21,57 @@ enum class HotkeyGesture {
     HoldStop,
 };
 
+struct ActiveHotkey {
+    int id = 0;
+    UINT modifiers = 0;
+    UINT key = 0;
+
+    bool operator==(const ActiveHotkey&) const = default;
+    bool Mouse() const { return key == VK_MBUTTON || key == VK_XBUTTON1 || key == VK_XBUTTON2; }
+    bool MatchesMessage(int identifier, LPARAM chord) const {
+        // Some local test senders provide only an id. A real WM_HOTKEY
+        // includes the original chord, which may predate a settings change.
+        return id && id == identifier && !Mouse() &&
+            (!chord || (HIWORD(chord) == key && (LOWORD(chord) & ~static_cast<UINT>(MOD_NOREPEAT)) == modifiers));
+    }
+};
+
+using ActiveHotkeys = std::array<ActiveHotkey, kHotkeyCount>;
+
+inline ActiveHotkeys RequestedHotkeys(const std::array<HotkeyBinding, kHotkeyCount>& bindings,
+                                     bool hidden, bool backgroundMedia, bool suppressed) {
+    ActiveHotkeys requested{};
+    if (suppressed) return requested;
+    for (size_t index = 0; index < bindings.size(); ++index) {
+        const auto action = static_cast<HotkeyAction>(index);
+        const auto& binding = bindings[index];
+        if (!binding.enabled || !binding.virtualKey || !binding.id) continue;
+        if (hidden && action != HotkeyAction::ToggleHidden &&
+            !(backgroundMedia && IsMediaAction(action))) continue;
+        requested[index] = {binding.id, binding.modifiers, binding.virtualKey};
+    }
+    return requested;
+}
+
+// Remove all changed registrations before installing new ones, so two keys
+// can be swapped. Failed registrations remain empty and are retried alone.
+template <typename Remove, typename Install>
+void UpdateHotkeyRegistrations(ActiveHotkeys& active, const ActiveHotkeys& requested,
+                               Remove remove, Install install) {
+    for (size_t index = 0; index < active.size(); ++index) {
+        auto& item = active[index];
+        if (item.id && item != requested[index]) {
+            if (!item.Mouse()) remove(item.id);
+            item = {};
+        }
+    }
+    for (size_t index = 0; index < active.size(); ++index) {
+        const auto& item = requested[index];
+        if (!active[index].id && item.id && (item.Mouse() || install(index, item)))
+            active[index] = item;
+    }
+}
+
 class HotkeyManager {
 public:
     using ActionCallback = std::function<void(HotkeyAction, HotkeyGesture)>;
@@ -35,7 +86,7 @@ public:
                ActionCallback callback);
     void Stop();
     void Refresh(bool hidden, bool backgroundMediaHotkeys, bool inputSuppressed);
-    bool HandleHotkeyMessage(int identifier);
+    bool HandleHotkeyMessage(int identifier, LPARAM chord);
     bool HandleMouseMessage(WPARAM virtualKey, LPARAM packedState);
     bool HandleKeyboardMessage(WPARAM virtualKey, LPARAM packedState);
     void Tick();
@@ -70,16 +121,12 @@ private:
     void SetRawMouseRegistration(bool enabled);
     bool NeedsRawMouseInput() const;
     void HandleRawInput(LPARAM rawInputHandle) const;
-    bool IsActionActive(HotkeyAction action) const;
-    std::optional<HotkeyAction> FindById(int identifier) const;
-    std::optional<HotkeyAction> FindMouseAction(UINT virtualKey, UINT modifiers) const;
-    std::optional<HotkeyAction> FindKeyboardAction(UINT virtualKey, UINT modifiers) const;
+    std::optional<HotkeyAction> FindAction(UINT virtualKey, UINT modifiers, bool mouse) const;
     void TriggerAction(HotkeyAction action);
     void BeginGesture(HotkeyAction action, UINT virtualKey, bool mouse,
                       bool releaseByMessage = false);
     void ReleaseGesture();
     static UINT CurrentModifiers();
-    static bool IsMouseKey(UINT virtualKey);
     static std::optional<size_t> MouseStateIndex(UINT virtualKey);
 
     static HotkeyManager* instance_;
@@ -95,8 +142,7 @@ private:
     CaptureCallback captureCallback_;
     std::optional<PendingGesture> pending_;
     std::vector<std::wstring> registrationErrors_;
-    bool hidden_ = false;
-    bool backgroundMediaHotkeys_ = false;
+    ActiveHotkeys active_{};
     bool inputSuppressed_ = false;
     std::array<bool, 3> mouseDown_{};
     std::array<bool, 256> keyboardDown_{};

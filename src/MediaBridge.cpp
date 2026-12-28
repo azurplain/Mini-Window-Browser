@@ -22,15 +22,21 @@ const wchar_t* MediaBridge::BootstrapScript() {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     const element = /** @type {HTMLElement} */ (node);
     const tag = element.tagName ? element.tagName.toLowerCase() : '';
-    return tag === 'input' || tag === 'textarea' || tag === 'select' ||
+    if (element.readOnly || element.disabled || element.getAttribute('aria-readonly') === 'true') return false;
+    if (tag === 'input') return !['checkbox', 'radio', 'button', 'submit', 'reset', 'file',
+      'image', 'color', 'range', 'hidden'].includes((element.type || '').toLowerCase());
+    return tag === 'textarea' || tag === 'select' ||
       element.isContentEditable || element.getAttribute('role') === 'textbox' ||
       element.getAttribute('role') === 'searchbox' ||
       element.getAttribute('aria-multiline') === 'true';
   };
 
-  let lastTyping = null;
+  let lastTyping = null, suspended = false;
   const publishTyping = () => {
-    const typing = document.hasFocus() && isEditable(document.activeElement);
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement)
+      active = active.shadowRoot.activeElement;
+    const typing = !suspended && !document.hidden && document.hasFocus() && isEditable(active);
     if (typing === lastTyping) return;
     lastTyping = typing;
     try { chrome.webview.postMessage(typing ? 'MWB_TYPING:1' : 'MWB_TYPING:0'); } catch (_) {}
@@ -42,7 +48,12 @@ const wchar_t* MediaBridge::BootstrapScript() {
     if (video) state.lastInteracted = video;
     queueMicrotask(publishTyping);
   }, true);
-  window.addEventListener('blur', publishTyping, true);
+  window.addEventListener('blur', () => queueMicrotask(publishTyping), true);
+  window.addEventListener('focus', () => queueMicrotask(publishTyping), true);
+  document.addEventListener('visibilitychange', publishTyping, true);
+  document.addEventListener('compositionstart', publishTyping, true);
+  window.addEventListener('pagehide', () => { suspended = true; publishTyping(); }, true);
+  window.addEventListener('pageshow', () => { suspended = false; publishTyping(); }, true);
   queueMicrotask(publishTyping);
 
   const scoreVideo = (video) => {
@@ -54,45 +65,37 @@ const wchar_t* MediaBridge::BootstrapScript() {
       ? 0 : visibleWidth * visibleHeight;
     let score = visibleArea;
     if (!video.paused && !video.ended) score += 1e12;
-    if (video === state.lastInteracted) score += 2e12;
+    if (video === state.lastInteracted && (visibleArea > 0 || (!video.paused && !video.ended))) score += 2e12;
     return score;
   };
 
   const activeVideo = () => {
-    const videos = Array.from(document.querySelectorAll('video'));
-    if (!videos.length) return null;
-    videos.sort((a, b) => scoreVideo(b) - scoreVideo(a));
-    return videos[0];
-  };
-
-  const queryDeep = (selector) => {
-    const roots = [document];
-    const visited = new Set();
-    while (roots.length) {
-      const root = roots.shift();
-      if (!root || visited.has(root)) continue;
-      visited.add(root);
-      try {
-        const match = root.querySelector(selector);
-        if (match) return match;
-        for (const element of root.querySelectorAll('*')) {
-          if (element.shadowRoot) roots.push(element.shadowRoot);
-        }
-      } catch (_) {}
+    let best = null, bestScore = -1;
+    for (const video of document.querySelectorAll('video')) {
+      const score = scoreVideo(video);
+      if (score > bestScore) { best = video; bestScore = score; }
     }
-    return null;
+    return best;
   };
 
   const clickFirst = (selectors) => {
-    for (const selector of selectors) {
-      const element = queryDeep(selector);
-      if (!element || typeof element.click !== 'function' ||
-          !element.getClientRects().length || element.disabled ||
-          element.getAttribute('aria-disabled') === 'true') continue;
-      try {
-        element.click();
-        return true;
-      } catch (_) {}
+    // Prefer the common document path. Discover open shadow roots only
+    // on a miss, at most once per root for this complete selector list.
+    const roots = [document];
+    for (let i = 0; i < roots.length; ++i) {
+      const root = roots[i];
+      for (const selector of selectors) {
+        for (const element of root.querySelectorAll(selector)) {
+          if (typeof element.click !== 'function' || element.disabled ||
+              element.getAttribute('aria-disabled') === 'true' || !element.getClientRects().length) continue;
+          const style = getComputedStyle(element);
+          if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) continue;
+          try { element.click(); return true; } catch (_) {}
+        }
+      }
+      for (const element of root.querySelectorAll('*')) {
+        if (element.shadowRoot) roots.push(element.shadowRoot);
+      }
     }
     return false;
   };
@@ -116,20 +119,23 @@ const wchar_t* MediaBridge::BootstrapScript() {
     return 'html5';
   };
 
-  const stopHold = () => {
+  const stopHold = (resume = true) => {
     if (!state.hold) return;
     const video = state.hold.video;
+    state.hold = null;
     if (state.reverseTimer) {
       clearInterval(state.reverseTimer);
       state.reverseTimer = 0;
     }
     if (video && video.isConnected) {
       try { video.playbackRate = state.originalRate; } catch (_) {}
-      if (state.originalPaused) video.pause();
-      else video.play().catch(() => {});
+      try {
+        if (state.originalPaused) video.pause();
+        else if (resume && video.paused) video.play()?.catch(() => {});
+      } catch (_) {}
     }
-    state.hold = null;
   };
+  window.addEventListener('pagehide', () => stopHold(false), true);
 
 )MWBJS" L"\n" LR"MWBJS(
   const handlePreviousNext = (direction) => {
@@ -181,6 +187,13 @@ const wchar_t* MediaBridge::BootstrapScript() {
       stopHold();
       return true;
     }
+    if (name === 'pause') {
+      stopHold(false);
+      for (const video of document.querySelectorAll('video')) {
+        try { if (!video.paused) video.pause(); } catch (_) {}
+      }
+      return true;
+    }
     if (name === 'previous') return handlePreviousNext(-1);
     if (name === 'next') return handlePreviousNext(1);
 
@@ -205,51 +218,82 @@ const wchar_t* MediaBridge::BootstrapScript() {
       state.originalRate = Number(video.playbackRate) || 1;
       state.originalPaused = video.paused;
       state.hold = { video, direction: name === 'holdForward' ? 1 : -1, rate };
-      if (name === 'holdForward') {
-        video.playbackRate = rate;
-        video.play().catch(() => {});
-      } else {
-        video.pause();
-        const stepMs = 100;
-        state.reverseTimer = setInterval(() => {
-          if (!state.hold || !video.isConnected) return stopHold();
-          video.currentTime = Math.max(0, video.currentTime - rate * stepMs / 1000);
-        }, stepMs);
+      const hold = state.hold;
+      try {
+        if (name === 'holdForward') {
+          video.playbackRate = rate;
+          if (video.paused) video.play()?.catch(() => { if (state.hold === hold) stopHold(); });
+        } else {
+          video.pause();
+          const stepMs = 100;
+          state.reverseTimer = setInterval(() => {
+            if (state.hold !== hold) return;
+            if (!video.isConnected) return stopHold();
+            try {
+              video.currentTime = Math.max(0, video.currentTime - rate * stepMs / 1000);
+            } catch (_) { stopHold(); }
+          }, stepMs);
+        }
+        return true;
+      } catch (_) {
+        stopHold();
+        return false;
       }
-      return true;
     }
     return false;
   };
 
+  // The same dispatcher runs in each document. An accessible child is
+  // called once, never called and then sent the same command as a message.
+  const relay = (name, value) => {
+    const all = name === 'stopHold' || name === 'pause';
+    let handled = false;
+    try {
+      if (window === window.top || all || (name !== 'previous' && name !== 'next') || activeVideo())
+        handled = command(name, value);
+    } catch (_) {}
+    if (handled && !all) return true;
+    const pending = [];
+    for (let i = 0; i < window.frames.length; ++i) {
+      const frame = window.frames[i];
+      let bridge;
+      try { bridge = frame.__miniWindowBridge; } catch (_) {}
+      if (typeof bridge?.relay !== 'function') { pending.push(frame); continue; }
+      try {
+        if (bridge.relay(name, value)) {
+          handled = true;
+          if (!all) return true;
+        }
+      } catch (_) {}
+    }
+    for (const frame of pending) {
+      try { frame.postMessage({type: frameCommandType, name, value}, '*'); handled = true; } catch (_) {}
+    }
+    return handled;
+  };
+  const allowed = new Set(['stopHold', 'pause', 'togglePlay', 'previous', 'next', 'seekForward',
+                           'seekBackward', 'holdForward', 'holdBackward']);
   window.addEventListener('message', (event) => {
     const data = event.data;
     if (window.parent === window || event.source !== window.parent ||
-        !data || data.type !== frameCommandType || typeof data.name !== 'string') return;
-    if (data.name !== 'stopHold' && !activeVideo()) return;
-    command(data.name, data.value);
+        !data || data.type !== frameCommandType || !allowed.has(data.name)) return;
+    relay(data.name, Number.isFinite(data.value) ? data.value : 3);
   });
 
+  // On demand only. No URL, page text, playback position or player metadata.
   const diagnostic = () => {
     const video = activeVideo();
-    if (!video) return { site: site(), adapter: site(), video: null };
-    let quality = {};
-    try { quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {}; } catch (_) {}
-    return {
-      site: location.hostname,
-      adapter: site(),
-      video: {
-        width: video.videoWidth || 0,
-        height: video.videoHeight || 0,
-        currentTime: Number(video.currentTime || 0).toFixed(1),
-        playbackRate: video.playbackRate,
-        paused: video.paused,
-        droppedVideoFrames: quality.droppedVideoFrames || video.webkitDroppedFrameCount || 0,
-        totalVideoFrames: quality.totalVideoFrames || video.webkitDecodedFrameCount || 0
-      }
-    };
+    if (!video) return null;
+    let quality;
+    try { quality = video.getVideoPlaybackQuality?.(); } catch (_) {}
+    const total = quality?.totalVideoFrames ?? video.webkitDecodedFrameCount;
+    const dropped = quality?.droppedVideoFrames ?? video.webkitDroppedFrameCount;
+    const counter = n => Number.isSafeInteger(n) && n >= 0 ? n : -1;
+    return [video.videoWidth || 0, video.videoHeight || 0, video.paused ? 1 : 0,
+            counter(total), counter(dropped)];
   };
 
-  window.__miniWindowBridge = { command, diagnostic, activeVideo };
+  window.__miniWindowBridge = { command, relay, diagnostic, activeVideo };
 })();
 )MWBJS";
 }
@@ -266,20 +310,54 @@ std::wstring MediaBridge::CommandScript(MediaCommand command, int holdRate) {
     case MediaCommand::StopHold: name = L"stopHold"; break;
     case MediaCommand::Previous: name = L"previous"; break;
     case MediaCommand::Next: name = L"next"; break;
+    case MediaCommand::Pause: name = L"pause"; break;
     }
     const std::wstring commandName(name);
     const std::wstring rate = std::to_wstring(holdRate);
     return L"(() => { const name='" + commandName + L"'; const value=" + rate +
-        L"; if (window.__miniWindowBridge && window.__miniWindowBridge.command(name,value)) return true; "
-        L"let posted=false; for (let i=0;i<window.frames.length;++i) { const frame=window.frames[i]; "
-        L"try { if (frame.__miniWindowBridge && frame.__miniWindowBridge.command(name,value)) return true; } catch (_) {} "
-        L"try { frame.postMessage({type:'MWB_MEDIA_COMMAND_V1',name,value},'*'); posted=true; } catch (_) {} } "
-        L"return posted; })();";
+        L"; try { return !!window.__miniWindowBridge?.relay(name,value); } catch (_) { return false; } })();";
+}
+
+const wchar_t* MediaBridge::FullscreenAspectScript() {
+    // A fullscreen iframe or document may have an unrelated playing video
+    // behind it. Never resize the host to that background video's aspect.
+    return LR"JS((() => {
+      let root = document.fullscreenElement;
+      for (let depth = 0; root && depth < 8; ++depth) {
+        if (root.tagName === 'IFRAME') {
+          try { root = root.contentDocument?.fullscreenElement; } catch (_) { return 0; }
+          continue;
+        }
+        if (root.shadowRoot?.fullscreenElement) {
+          root = root.shadowRoot.fullscreenElement;
+          continue;
+        }
+        break;
+      }
+      if (!root) return 0;
+      const ratio = v => v.videoWidth > 0 && v.videoHeight > 0 ? v.videoWidth / v.videoHeight :
+        v.clientWidth > 0 && v.clientHeight > 0 ? v.clientWidth / v.clientHeight : 0;
+      if (root.tagName === 'VIDEO') return ratio(root);
+      let best = 0, bestScore = 0;
+      for (const scope of [root, root.shadowRoot]) {
+        if (!scope?.querySelectorAll) continue;
+        for (const v of scope.querySelectorAll('video')) {
+          const box = v.getBoundingClientRect();
+          const area = (box.right - box.left) * (box.bottom - box.top);
+          if (!(area > 0)) continue;
+          const style = getComputedStyle(v);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+          const score = area + (!v.paused && !v.ended ? 1e12 : 0);
+          const candidate = ratio(v);
+          if (score > bestScore && candidate > 0) { bestScore = score; best = candidate; }
+        }
+      }
+      return best;
+    })())JS";
 }
 
 std::wstring MediaBridge::DiagnosticScript() {
-    return L"(() => JSON.stringify(window.__miniWindowBridge ? "
-           L"window.__miniWindowBridge.diagnostic() : {adapter:'unavailable',video:null}))();";
+    return L"(() => window.__miniWindowBridge?.diagnostic?.() ?? null)();";
 }
 
 } // namespace xiaochuang

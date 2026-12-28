@@ -42,21 +42,72 @@ constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14Smoke";
 constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV14";
+#if defined(XC_VISUAL)
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-LocalC-SingleInstance";
+#elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-SingleInstance";
+#elif defined(XC_WINDOW_TO_VISUAL)
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-LocalB-SingleInstance";
+#else
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-Local-SingleInstance";
+#endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
 constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SingleInstance";
 #endif
+constexpr wchar_t kSupportWindowClass[] = L"XiaoChuangSupportV15";
+constexpr wchar_t kSettingsSurfaceClass[] = L"XiaoChuangSettingsSurfaceV15";
 constexpr UINT kCloseCurrentTabCommand = 51001;
 constexpr UINT kCloseOtherTabsCommand = 51002;
 constexpr UINT kCloseAllTabsCommand = 51003;
 constexpr UINT kRepairWebViewCommand = 51004;
-// The WebView2 host is a real child window: every pixel it covers answers
-// WM_NCHITTEST with HTCLIENT, so the frame never learns that the cursor is over
-// its own edge. This band has to stay outside of the WebView bounds (see
-// ResizeWebView) or the left, right and bottom borders cannot be dragged.
-constexpr int kResizeBorderDip = 7;
+constexpr UINT kSwitchTabBase = 53000;
+constexpr UINT kBrowserCommandMessage = WM_APP + 81;
+constexpr UINT kReopenTabsCommand = 51005;
+
+constexpr wchar_t kLogMenuLabel[] = L"日志与诊断 ▾";
+constexpr UINT_PTR kButtonHoverId = 3;
+
+LRESULT CALLBACK ButtonHoverProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                  UINT_PTR id, DWORD_PTR hot) {
+    if (message == WM_ERASEBKGND) return 1; // Owner drawing fills the entire client.
+    if (message == WM_MOUSEMOVE && !hot) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+        if (TrackMouseEvent(&track)) {
+            SetWindowSubclass(window, ButtonHoverProc, id, 1);
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    } else if (hot && (message == WM_MOUSELEAVE || message == WM_CANCELMODE ||
+                       (message == WM_SHOWWINDOW && !wParam) || (message == WM_ENABLE && !wParam))) {
+        SetWindowSubclass(window, ButtonHoverProc, id, 0);
+        InvalidateRect(window, nullptr, FALSE);
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, ButtonHoverProc, id);
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+void SetChildVisible(HWND child, bool visible) {
+    if (child && ((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0) != visible)
+        ShowWindow(child, visible ? SW_SHOWNA : SW_HIDE);
+}
+
+std::wstring MenuTitle(const std::wstring& text) {
+    std::wstring result;
+    for (wchar_t ch : text) {
+        if (result.size() >= 64 && !IS_LOW_SURROGATE(ch)) {
+            result += L"…";
+            break;
+        }
+        if (ch == L'&') result += L'&';
+        result += ch < L' ' ? L' ' : ch;
+    }
+    return result;
+}
 
 // Geometry metadata only: physical coordinates and sizes, never page content.
 std::string RectLog(const RECT& rect) {
@@ -106,11 +157,53 @@ int ComboValue(HWND combo, int fallback = 0) {
 }
 
 int ParseInteger(HWND edit, int fallback) {
-    const std::wstring text = WindowText(edit);
-    if (text.empty()) return fallback;
-    wchar_t* end = nullptr;
-    const long value = wcstol(text.c_str(), &end, 10);
-    return end == text.c_str() ? fallback : static_cast<int>(value);
+    return ParseSettingNumber(WindowText(edit), fallback);
+}
+
+void SetTextIfChanged(HWND control, const std::wstring& value) {
+    if (control && WindowText(control) != value) SetWindowTextW(control, value.c_str());
+}
+
+int SelectedLibraryIndex(HWND list, size_t size) {
+    const LRESULT row = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (row == LB_ERR) return -1;
+    const LRESULT index = SendMessageW(list, LB_GETITEMDATA, row, 0);
+    return index >= 0 && static_cast<size_t>(index) < size ? static_cast<int>(index) : -1;
+}
+
+// Filtered row numbers are never used as indexes in the original collection.
+template<class T, class Include, class Label>
+int FillLibrary(HWND list, const std::vector<T>& source, int selected, Include include, Label label) {
+    const auto priorTop = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    int match = -1;
+    for (size_t i = 0; i < source.size(); ++i) {
+        if (!include(source[i])) continue;
+        const auto& text = label(source[i]);
+        const LRESULT row = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        if (row < 0) break;
+        SendMessageW(list, LB_SETITEMDATA, row, static_cast<LPARAM>(i));
+        if (selected == static_cast<int>(i)) match = static_cast<int>(row);
+    }
+    if (match >= 0) {
+        SendMessageW(list, LB_SETTOPINDEX, priorTop, 0);
+        SendMessageW(list, LB_SETCURSEL, match, 0);
+    }
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, nullptr, TRUE);
+    return match < 0 ? -1 : selected;
+}
+
+HWND CreateLibraryEdit(HWND parent, int id, const wchar_t* cue, bool multiline = false) {
+    const DWORD style = multiline ? ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL : ES_AUTOHSCROLL;
+    HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | style,
+        0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr);
+    const int margin = MulDiv(5, GetDpiForWindow(parent), 96);
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(margin, margin));
+    if (cue && !multiline) SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+    return edit;
 }
 
 bool IsMouseVirtualKey(UINT virtualKey) {
@@ -126,10 +219,23 @@ bool IsPlaceholderTabTitle(const std::wstring& title) {
 }
 
 BOOL CALLBACK ApplyControlTheme(HWND control, LPARAM useDarkValue) {
+    // Restrict theme messages to our own controls, leaving the browser
+    // subtree to WebView2. SetWindowTheme already sends WM_THEMECHANGED.
+    if (GetWindowThreadProcessId(control, nullptr) != GetCurrentThreadId()) return TRUE;
+    wchar_t type[48]{};
+    if (!GetClassNameW(control, type, static_cast<int>(std::size(type)))) return TRUE;
+    if (!_wcsicmp(type, kSettingsSurfaceClass)) {
+        // WS_CLIPCHILDREN excludes the sheet and viewport from the owner's
+        // invalid area. Their backgrounds must also follow a palette switch.
+        InvalidateRect(control, nullptr, FALSE);
+        return TRUE;
+    }
+    const auto supported = {L"Button", L"Edit", L"Static", L"ListBox", L"ComboBox", WC_TABCONTROLW, TRACKBAR_CLASSW};
+    if (std::none_of(supported.begin(), supported.end(),
+                     [&](const wchar_t* name) { return !_wcsicmp(type, name); })) return TRUE;
     const bool useDark = useDarkValue != 0;
     SetWindowTheme(control, useDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-    SendMessageW(control, WM_THEMECHANGED, 0, 0);
-    InvalidateRect(control, nullptr, TRUE);
+    InvalidateRect(control, nullptr, FALSE);
     return TRUE;
 }
 
@@ -137,9 +243,7 @@ void ApplyThemeToWindowTree(HWND window, bool useDark) {
     if (!window || !IsWindow(window)) return;
     SetWindowTheme(window, useDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     EnumChildWindows(window, ApplyControlTheme, useDark ? 1 : 0);
-    SendMessageW(window, WM_THEMECHANGED, 0, 0);
-    RedrawWindow(window, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
 }
 
 } // namespace
@@ -158,18 +262,38 @@ int Application::Run(HINSTANCE instance, int showCommand) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (settingsWheel_.active && (message.message == WM_LBUTTONDOWN ||
+            message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN))
+            StopSettingsScroll();
+        // A closed combo or the opacity slider must not silently change
+        // its value while scrolling through settings. Keep open lists native.
+        if (message.message == WM_MOUSEWHEEL && settingsWindow_ && !settingsDropDown_ &&
+            !GetCapture() && IsChild(settingsWindow_, message.hwnd) && IsWindowVisible(settingsWindow_)) {
+            ScrollSettingsWheel(GET_WHEEL_DELTA_WPARAM(message.wParam));
+            continue;
+        }
         if (captureAction_ && settingsWindow_ &&
             (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) &&
             (message.hwnd == settingsWindow_ || IsChild(settingsWindow_, message.hwnd))) {
             if (HandleHotkeyCaptureKey(static_cast<UINT>(message.wParam))) continue;
+        }
+        if (message.message == WM_KEYDOWN && (message.hwnd == mainWindow_ || IsChild(mainWindow_, message.hwnd))) {
+            const auto command = BrowserShortcut(static_cast<UINT>(message.wParam));
+            if (command != BrowserCommand::None) {
+                if (!(message.lParam & (1LL << 30))) RunBrowserCommand(command);
+                continue;
+            }
         }
         const auto dispatchDialog = [&message](HWND dialog) {
             return dialog && IsWindowVisible(dialog) &&
                 (message.hwnd == dialog || IsChild(dialog, message.hwnd)) &&
                 IsDialogMessageW(dialog, &message);
         };
-        if (dispatchDialog(settingsWindow_) || dispatchDialog(bookmarkWindow_) ||
-            dispatchDialog(presetWindow_)) continue;
+        if (dispatchDialog(settingsWindow_)) {
+            if (message.message == WM_KEYDOWN && message.wParam == VK_TAB) RevealSetting(GetFocus());
+            continue;
+        }
+        if (dispatchDialog(bookmarkWindow_) || dispatchDialog(presetWindow_)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -180,6 +304,7 @@ int Application::Run(HINSTANCE instance, int showCommand) {
 
 bool Application::Initialize(HINSTANCE instance, int showCommand) {
     instance_ = instance;
+    inputGuard_.ObserveForeground(GetForegroundWindow());
     singleInstanceMutex_ = CreateMutexW(nullptr, TRUE, kSingleInstanceName);
     if (!singleInstanceMutex_) return false;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -189,8 +314,21 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
         return false;
     }
 
-    config_.Load(state_);
+    taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
+    configError_ = !config_.Load(state_);
+    if (configError_) logs_.Write("config.load.failed", "writes_disabled=1");
     logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
+#if defined(XC_VISUAL)
+    constexpr LPCWSTR hosting = nullptr;
+#elif defined(XC_WINDOW_TO_VISUAL)
+    constexpr auto hosting = L"COREWEBVIEW2_HOSTING_MODE_WINDOW_TO_VISUAL";
+#else
+    constexpr LPCWSTR hosting = nullptr;
+#endif
+    hostConfigured_ = SetEnvironmentVariableW(L"COREWEBVIEW2_FORCED_HOSTING_MODE", hosting)
+        || (!hosting && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    logs_.Write("webview.host", std::string("request=") + kHostRequest +
+        " configured=" + (hostConfigured_ ? "1" : "0") + " actual=unknown");
     logs_.Write("application.start",
         "tabs=" + std::to_string(state_.tabs.size()) +
         " auto_cleanup=" + std::to_string(state_.settings.autoCleanLogs ? 1 : 0) +
@@ -229,10 +367,12 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     if (largeIcon_) SendMessageW(mainWindow_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon_));
     if (smallIcon_) SendMessageW(mainWindow_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
 
+    RefreshWindowCaption();
     windowModes_.Initialize(mainWindow_, &state_.settings, state_.session.normalRect,
         state_.session.maximized, chromeHeight_, Scale(kResizeBorderDip),
         [this](bool visible) { ShowChrome(visible); },
         [this]() { LayoutMainControls(); });
+    SetTextIfChanged(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
     LogWindowState("window.restore.applied", "requested=" + RectLog(initial));
     hotkeysStarted_ = hotkeys_.Start(mainWindow_, &state_.hotkeys,
         [this](HotkeyAction action, HotkeyGesture gesture) { ExecuteMediaAction(action, gesture); });
@@ -258,7 +398,6 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
 
 void Application::Shutdown() {
     if (shuttingDown_) return;
-    SaveConfiguration();
     logs_.Write("application.shutdown", "tabs=" + std::to_string(state_.tabs.size()));
     shuttingDown_ = true;
     hotkeys_.Stop();
@@ -266,8 +405,10 @@ void Application::Shutdown() {
     windowModes_.Shutdown();
     RemoveTrayIcon();
     CloseWebView();
-    if (uiFont_) { DeleteObject(uiFont_); uiFont_ = nullptr; }
-    if (titleFont_) { DeleteObject(titleFont_); titleFont_ = nullptr; }
+    for (const auto& [dpi, fonts] : fonts_)
+        for (HFONT font : fonts) if (font) DeleteObject(font);
+    fonts_.clear();
+    uiFont_ = titleFont_ = nullptr;
     if (largeIcon_) { DestroyIcon(largeIcon_); largeIcon_ = nullptr; }
     if (smallIcon_) { DestroyIcon(smallIcon_); smallIcon_ = nullptr; }
     if (singleInstanceMutex_) { CloseHandle(singleInstanceMutex_); singleInstanceMutex_ = nullptr; }
@@ -275,7 +416,9 @@ void Application::Shutdown() {
 
 void Application::RegisterWindowClasses() {
     WNDCLASSEXW mainClass{sizeof(mainClass)};
-    mainClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    // Preserve valid client pixels during live resizing. Width-dependent
+    // decorations invalidate their own changed areas in LayoutMainControls.
+    mainClass.style = CS_DBLCLKS;
     mainClass.lpfnWndProc = MainWindowProc;
     mainClass.hInstance = instance_;
     mainClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -285,13 +428,19 @@ void Application::RegisterWindowClasses() {
     RegisterClassExW(&mainClass);
 
     WNDCLASSEXW popupClass{sizeof(popupClass)};
-    popupClass.style = CS_HREDRAW | CS_VREDRAW;
+    popupClass.style = 0;
     popupClass.hInstance = instance_;
     popupClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     popupClass.hIcon = mainClass.hIcon;
     popupClass.hIconSm = mainClass.hIconSm;
     popupClass.lpszClassName = kSettingsWindowClass;
     popupClass.lpfnWndProc = SettingsWindowProc;
+    RegisterClassExW(&popupClass);
+    popupClass.lpszClassName = kSupportWindowClass;
+    popupClass.lpfnWndProc = SupportWindowProc;
+    RegisterClassExW(&popupClass);
+    popupClass.lpszClassName = kSettingsSurfaceClass;
+    popupClass.lpfnWndProc = SettingsSurfaceProc;
     RegisterClassExW(&popupClass);
     popupClass.lpszClassName = kBookmarkWindowClass;
     popupClass.lpfnWndProc = BookmarkWindowProc;
@@ -313,6 +462,10 @@ void Application::CreateMainControls() {
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_FIXEDWIDTH | TCS_OWNERDRAWFIXED | TCS_FOCUSNEVER,
         0, 0, 0, 0, mainWindow_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(Tabs)), instance_, nullptr);
     SetWindowSubclass(tabControl_, TabSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    SendMessageW(tabControl_, TCM_SETMINTABWIDTH, 0, 1);
+    moreButton_ = CreateThemedButton(mainWindow_, L"⋯", More);
+    tabListButton_ = CreateThemedButton(mainWindow_, L"⌄", TabList);
+    SendMessageW(addressEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索或输入网址"));
     goButton_ = CreateThemedButton(mainWindow_, L"前往", Go);
     addTabButton_ = CreateThemedButton(mainWindow_, L"＋", AddTab);
     minimizeButton_ = CreateThemedButton(mainWindow_, L"—", Minimize);
@@ -324,109 +477,108 @@ void Application::CreateMainControls() {
     settingsButton_ = CreateThemedButton(mainWindow_, L"设置", Settings);
 
     const HWND controls[] = {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
-        maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
+        maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_, moreButton_, tabListButton_};
     for (HWND control : controls) SetControlFont(control);
-    // These four sit against the top-right frame edge; let the resize band win
+    // These controls sit against the top-right frame edge; let the resize band win
     // over them so the corner and the top of the right border stay draggable.
-    const HWND frameAdjacent[] = {addTabButton_, minimizeButton_, maximizeButton_, closeButton_};
+    const HWND frameAdjacent[] = {tabListButton_, addTabButton_, minimizeButton_, maximizeButton_, closeButton_};
     for (HWND control : frameAdjacent) {
         SetWindowSubclass(control, BorderBandSubclassProc, 2, reinterpret_cast<DWORD_PTR>(this));
     }
+    RefreshToolbarHints();
     RebuildTabControl();
+    SyncAddress(true);
+    UpdateBookmarkStar();
+    RefreshWindowCaption();
+}
+
+void Application::RefreshToolbarHints() {
+    if (!hints_) {
+        hints_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+            CW_USEDEFAULT, CW_USEDEFAULT, mainWindow_, nullptr, instance_, nullptr);
+    }
+    if (!hints_) return;
+    const auto hint = [&](HWND control, const wchar_t* text) {
+        if (!control) return;
+        TOOLINFOW tool{sizeof(tool)};
+        tool.hwnd = mainWindow_;
+        tool.uId = reinterpret_cast<UINT_PTR>(control);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.lpszText = const_cast<wchar_t*>(text);
+        SendMessageW(hints_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    };
+    SendMessageW(hints_, TTM_SETMAXTIPWIDTH, 0, Scale(370));
+    hint(tabControl_, LPSTR_TEXTCALLBACKW);
+    hint(moreButton_, L"标签页、书签、预设和设置");
+    hint(tabListButton_, L"查看全部标签页");
+    hint(addTabButton_, L"新建标签页（Ctrl+T）");
+    hint(minimizeButton_, L"最小化");
+    hint(maximizeButton_, L"最大化 / 还原");
+    hint(closeButton_, L"关闭小窗");
+    hint(starButton_, L"添加或移除当前书签");
+    hint(goButton_, L"打开网址或搜索（Enter）");
 }
 
 void Application::LayoutMainControls() {
-    if (!mainWindow_) return;
+    if (!mainWindow_ || !tabControl_) return;
     RECT client{};
-    GetClientRect(mainWindow_, &client);
-    const int width = client.right;
-    const bool chromeVisible = IsWindowVisible(tabControl_) != FALSE;
-    if (chromeVisible) {
-        const int leftMargin = Scale(4);
-        const int captionButtonWidth = Scale(36);
-        const int buttonY = Scale(1);
-        const int buttonHeight = tabRowHeight_ - Scale(2);
-        int right = width;
-        MoveWindow(closeButton_, right - captionButtonWidth, buttonY, captionButtonWidth, buttonHeight, TRUE);
-        right -= captionButtonWidth;
-        MoveWindow(maximizeButton_, right - captionButtonWidth, buttonY, captionButtonWidth, buttonHeight, TRUE);
-        right -= captionButtonWidth;
-        MoveWindow(minimizeButton_, right - captionButtonWidth, buttonY, captionButtonWidth, buttonHeight, TRUE);
-        right -= captionButtonWidth;
-        MoveWindow(addTabButton_, right - captionButtonWidth, buttonY,
-                   captionButtonWidth, buttonHeight, TRUE);
-        right -= captionButtonWidth;
+    if (!GetClientRect(mainWindow_, &client) || IsRectEmpty(&client)) return;
+    const int count = static_cast<int>(state_.tabs.size());
+    if (!windowModes_.IsImmersive() &&
+        (client.right != toolbarWidth_ || dpi_ != toolbarDpi_ || (tabItemsDirty_ && layout_.slots) || count != toolbarCount_)) {
+        const BrowserLayout next = CalculateBrowserLayout(client.right, dpi_, count);
+        const BrowserLayout old = layout_;
+        const auto oldDpi = toolbarDpi_;
+        layout_ = next;
 
-        const int dragReserve = Scale(72);
-        const int available = std::max(0, right - leftMargin);
-        const int stripCapacity = std::max(0, available - dragReserve);
-        const int tabCount = std::max(1, static_cast<int>(state_.tabs.size()));
-        const int itemWidth = std::min(Scale(132),
-            std::max(1, (stripCapacity - Scale(6)) / tabCount));
-        const int tabStripWidth = std::min(stripCapacity, itemWidth * tabCount + Scale(6));
-        MoveWindow(tabControl_, leftMargin, Scale(1), tabStripWidth,
-                   tabRowHeight_ - Scale(1), TRUE);
-        SendMessageW(tabControl_, TCM_SETITEMSIZE, 0,
-                     MAKELPARAM(itemWidth, tabRowHeight_ - Scale(5)));
-
-        const int navigationY = tabRowHeight_;
-        const int navigationButtonHeight = navigationRowHeight_ - Scale(8);
-        const int gap = Scale(5);
-        // These margins are the horizontal extent of the resize border. Any
-        // control that reaches closer to the side would own the band pixels and
-        // block the edge drag again, which is why they are not plain numbers.
-        const int margin = Scale(kResizeBorderDip);
-        const int smallWidth = Scale(34);
-        const int textWidth = Scale(52);
-        const bool compact = width < Scale(480);
-        const HWND optionalButtons[] = {
-            starButton_, bookmarkButton_, presetButton_, settingsButton_};
-        for (const HWND button : optionalButtons) {
-            ShowWindow(button, compact ? SW_HIDE : SW_SHOWNA);
-        }
-        ShowWindow(goButton_, SW_SHOWNA);
-        if (compact) {
-            const int compactMargin = Scale(kResizeBorderDip);
-            const int compactGoWidth = Scale(38);
-            const int goX = std::max(compactMargin, width - compactMargin - compactGoWidth);
-            MoveWindow(goButton_, goX, navigationY + Scale(4), compactGoWidth,
-                       navigationButtonHeight, TRUE);
-            MoveWindow(addressEdit_, compactMargin, navigationY + Scale(7),
-                       std::max(1, goX - compactMargin - Scale(4)),
-                       navigationRowHeight_ - Scale(14), TRUE);
+        const Placement controls[] = {
+            {tabControl_, old.tabs, next.tabs},
+            {tabListButton_, old.list, next.list, true},
+            {addTabButton_, old.add, next.add}, {minimizeButton_, old.minimize, next.minimize},
+            {maximizeButton_, old.maximize, next.maximize}, {closeButton_, old.close, next.close},
+            {addressEdit_, old.address, next.address}, {goButton_, old.go, next.go},
+            {moreButton_, old.more, next.more, true},
+            {starButton_, old.star, next.star, true},
+            {bookmarkButton_, old.bookmarks, next.bookmarks, true},
+            {presetButton_, old.presets, next.presets, true},
+            {settingsButton_, old.settings, next.settings, true}
+        };
+        if (PositionChildren(controls, !oldDpi)) {
+            toolbarWidth_ = client.right;
+            toolbarDpi_ = dpi_;
+            toolbarCount_ = count;
         } else {
-            int xRight = width - margin;
-            auto placeRight = [&](HWND button, int buttonWidth) {
-                xRight -= buttonWidth;
-                MoveWindow(button, xRight, navigationY + Scale(4), buttonWidth,
-                           navigationButtonHeight, TRUE);
-                xRight -= gap;
-            };
-            placeRight(settingsButton_, textWidth);
-            placeRight(presetButton_, textWidth);
-            placeRight(bookmarkButton_, textWidth);
-            placeRight(starButton_, smallWidth);
-            placeRight(goButton_, textWidth);
-            const int addressWidth = std::max(Scale(120), xRight - margin);
-            MoveWindow(addressEdit_, margin + Scale(9), navigationY + Scale(7),
-                       std::max(Scale(80), addressWidth - gap - Scale(20)),
-                       navigationRowHeight_ - Scale(14), TRUE);
+            toolbarDpi_ = 0; // Retry all placements on the next layout.
         }
+        const bool resizeTabs = old.itemWidth != next.itemWidth || old.itemHeight != next.itemHeight;
+        if (next.slots && (resizeTabs || oldDpi != dpi_)) {
+            SendMessageW(tabControl_, TCM_SETITEMSIZE, 0, MAKELPARAM(next.itemWidth, next.itemHeight));
+            // Resizing the HWND exposes only its edge. A different fixed item
+            // width can shift *all* titles and close marks within the strip.
+            if (!tabItemsDirty_ && old.slots == next.slots) InvalidateRect(tabControl_, nullptr, FALSE);
+        }
+        if (tabItemsDirty_ || next.slots != old.slots) SyncTabStrip();
+        const RECT damage = BrowserFrameDamage(old, next, oldDpi, dpi_, client.right);
+        if (!IsRectEmpty(&damage)) InvalidateRect(mainWindow_, &damage, FALSE);
     }
-    ResizeWebView();
-    InvalidateRect(mainWindow_, nullptr, FALSE);
+    ResizeWebView(&client);
 }
 
 void Application::ShowChrome(bool visible) {
-    const HWND controls[] = {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
-        maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
-    for (HWND control : controls) {
-        if (control) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+    for (HWND child : {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
+                       maximizeButton_, closeButton_}) SetChildVisible(child, visible);
+    // On reveal LayoutMainControls chooses the correct compact or full actions.
+    if (!visible) {
+        toolbarDpi_ = 0;
+        for (HWND button : {starButton_, bookmarkButton_, presetButton_, settingsButton_, moreButton_, tabListButton_})
+            SetChildVisible(button, false);
+        if (hints_) SendMessageW(hints_, TTM_POP, 0, 0);
     }
 }
 
 void Application::ApplyThemeToAllWindows() {
-    const HWND windows[] = {mainWindow_, settingsWindow_, bookmarkWindow_, presetWindow_};
+    const HWND windows[] = {mainWindow_, settingsWindow_, supportWindow_, bookmarkWindow_, presetWindow_};
     for (HWND window : windows) {
         if (!window || !IsWindow(window)) continue;
         theme_.ApplyWindowTheme(window);
@@ -444,14 +596,19 @@ void Application::UpdateDpi(UINT dpi) {
     tabRowHeight_ = Scale(32);
     navigationRowHeight_ = Scale(36);
     chromeHeight_ = tabRowHeight_ + navigationRowHeight_;
-    if (uiFont_) DeleteObject(uiFont_);
-    if (titleFont_) DeleteObject(titleFont_);
-    uiFont_ = CreateFontW(-Scale(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable Text");
-    titleFont_ = CreateFontW(-Scale(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable Display");
+    // Other owned windows may still be using the old monitor's fonts.
+    uiFont_ = FontForDpi(dpi_);
+    titleFont_ = FontForDpi(dpi_, true);
+}
+
+HFONT Application::FontForDpi(UINT dpi, bool heading) const {
+    if (!dpi) dpi = 96;
+    const int height = MulDiv(15, dpi, 96);
+    auto& font = fonts_[height][heading ? 1 : 0];
+    if (!font) font = CreateFontW(-height, 0, 0, 0, heading ? FW_SEMIBOLD : FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, heading ? L"Segoe UI Variable Display" : L"Segoe UI Variable Text");
+    return font;
 }
 
 LRESULT CALLBACK Application::MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -467,15 +624,35 @@ LRESULT CALLBACK Application::MainWindowProc(HWND window, UINT message, WPARAM w
 }
 
 LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (taskbarCreated_ && message == taskbarCreated_ && state_.settings.useSystemTray) {
+        trayIconAdded_ = false;
+        trayRetries_ = 0;
+        RefreshTrayMode();
+        return 0;
+    }
+#ifdef XC_VISUAL
+    if (!windowModes_.IsImmersive() && !windowModes_.IsHidden() &&
+        visualHost_.Input(webViewController_.get(), message, wParam, lParam))
+        return message == WM_SETCURSOR || (message >= WM_XBUTTONDOWN && message <= WM_XBUTTONDBLCLK)
+            ? TRUE : 0;
+#endif
     switch (message) {
     case WM_NCCALCSIZE:
         if (wParam) return 0;
         break;
     case WM_CREATE:
+        UpdateDpi(GetDpiForWindow(window));
         CreateMainControls();
         return 0;
     case WM_NCHITTEST:
         return HitTest(lParam);
+    case WM_LBUTTONDOWN:
+        if (IsWindowVisible(addressEdit_) &&
+            PtInRect(&layout_.addressFrame, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            FocusAddress();
+            return 0;
+        }
+        break;
     case WM_NCPAINT:
         if (windowModes_.IsSeamlessMaximized()) return 0;
         break;
@@ -509,17 +686,28 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_DPICHANGED: {
         const UINT previousDpi = dpi_;
         LogWindowState("window.dpi.before", "incoming=" + std::to_string(HIWORD(wParam)));
+        webViewBounds_.Reset();
         UpdateDpi(HIWORD(wParam));
         windowModes_.SetChromeHeight(chromeHeight_);
         windowModes_.SetContentBorder(Scale(kResizeBorderDip));
-        const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-        SetWindowPos(window, nullptr, suggested->left, suggested->top,
-                     suggested->right - suggested->left, suggested->bottom - suggested->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        // SetWindowPos can synchronously size the tabs. Install the new font first.
+        if (hints_) SendMessageW(hints_, TTM_SETMAXTIPWIDTH, 0, Scale(370));
         const HWND controls[] = {addressEdit_, tabControl_, goButton_, addTabButton_, minimizeButton_,
-            maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_};
-        for (HWND control : controls) SetControlFont(control);
+            maximizeButton_, closeButton_, starButton_, bookmarkButton_, presetButton_, settingsButton_, moreButton_, tabListButton_};
+        for (HWND control : controls) SetControlFont(control, uiFont_);
+        RECT target = *reinterpret_cast<const RECT*>(lParam);
+        if (windowModes_.IsSeamlessMaximized()) {
+            MONITORINFO info{sizeof(info)};
+            if (GetMonitorInfoW(MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST), &info))
+                target = info.rcWork;
+        }
+        RECT current{};
+        if (!GetWindowRect(window, &current) || !EqualRect(&current, &target))
+            SetWindowPos(window, nullptr, target.left, target.top,
+                         target.right - target.left, target.bottom - target.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
         LayoutMainControls();
+        LogHostScale();
         LogWindowState("window.dpi.changed",
             "from=" + std::to_string(previousDpi) + " to=" + std::to_string(dpi_));
         return 0;
@@ -555,16 +743,38 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         else if (id == Bookmarks) ShowBookmarkMenu();
         else if (id == Presets) ShowPresetWindow();
         else if (id == Settings) ShowSettingsWindow();
+        else if (id == More || id == TabList) ShowTabList(id == More ? moreButton_ : tabListButton_, id == More);
+        else if (id == Address && HIWORD(wParam) == EN_CHANGE && !syncingAddress_)
+            editingAddress_ = true;
         return 0;
     }
     case WM_NOTIFY: {
         const auto* header = reinterpret_cast<const NMHDR*>(lParam);
+        if (header && header->hwndFrom == hints_ && header->code == TTN_GETDISPINFOW &&
+            header->idFrom == reinterpret_cast<UINT_PTR>(tabControl_)) {
+            const int index = firstTab_ + hotTabSlot_;
+            if (hotTabSlot_ >= 0 && index >= 0 && index < static_cast<int>(state_.tabs.size())) {
+                auto* info = reinterpret_cast<NMTTDISPINFOW*>(lParam);
+                tabHint_ = hotTabClose_ ? L"关闭标签页" : FormatTabTitle(state_.tabs[index].title);
+                if (tabHint_.size() > 250) {
+                    tabHint_.resize(250);
+                    if (IS_HIGH_SURROGATE(tabHint_.back())) tabHint_.pop_back();
+                    tabHint_ += L"…";
+                }
+                info->lpszText = tabHint_.data();
+            }
+            return 0;
+        }
         if (header && header->idFrom == Tabs && header->code == TCN_SELCHANGE) {
-            SwitchTab(TabCtrl_GetCurSel(tabControl_));
+            const int selected = TabCtrl_GetCurSel(tabControl_);
+            if (!syncingTabs_ && selected >= 0 && firstTab_ + selected != state_.currentTabIndex)
+                SwitchTab(firstTab_ + selected);
         }
         return 0;
     }
     case WM_ENTERSIZEMOVE:
+        ++fullscreenSerial_;
+        pendingVideoFit_.reset();
         windowDragActive_ = true;
         windowDragCtrlUsed_ = false;
         windowDragSnapped_ = false;
@@ -591,7 +801,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         }
         break;
     case WM_EXITSIZEMOVE:
-        windowModes_.UpdateNormalRectFromWindow();
+        windowModes_.UpdateNormalRectFromWindow(windowDragActive_ ? &windowDragStartRect_ : nullptr);
         SaveConfiguration();
         if (windowDragActive_) {
             LogWindowState("window.drag.end",
@@ -609,31 +819,53 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         return 0;
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
-            if (state_.settings.useSystemTray) SetHidden(true);
+            minimized_ = true;
+            webViewBounds_.Reset();
+            CancelHealthCheck();
+            if (state_.settings.useSystemTray && trayIconAdded_) SetHidden(true);
+            else {
+                SyncWebViewVisibility();
+                windowModes_.RefreshImmersionTimer();
+            }
             return 0;
         }
-        if (!windowModes_.IsHidden() && webViewController_) {
-            webViewController_->put_IsVisible(TRUE);
+        if (!windowModes_.IsHidden()) {
+            if (minimized_) {
+                webViewBounds_.Reset();
+                minimized_ = false;
+                windowModes_.ResumeGeometry();
+                if (pendingVideoFit_) PostMessageW(window, kApplyFullscreenFitMessage, 0, 0);
+                windowModes_.InvalidateHoleGeometry();
+                windowModes_.OnImmersionTimer();
+                windowModes_.RefreshImmersionTimer();
+                ScheduleHealthCheck();
+            }
         }
         LayoutMainControls();
+        SyncWebViewVisibility();
         return 0;
     case WM_WINDOWPOSCHANGED:
         if (const auto* position = reinterpret_cast<const WINDOWPOS*>(lParam)) {
             const bool moved = (position->flags & SWP_NOMOVE) == 0;
             const bool sized = (position->flags & SWP_NOSIZE) == 0;
-            if (sized) LayoutMainControls();
-            if (webViewController_ && (moved || sized)) {
+            // DefWindowProc dispatches WM_SIZE for a client resize. Doing layout
+            // here as well moves every child twice during a live drag.
+            if (windowModes_.Mode() == WindowMode::ImmersionHole && (moved || sized))
+                windowModes_.InvalidateHoleGeometry();
+            if (webViewController_ && moved) {
                 webViewController_->NotifyParentWindowPositionChanged();
             }
         }
         break;
     case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE) {
+        if (inputGuardStarted_) PostMessageW(window, kMessageInputFocusChanged, 0, 0);
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            focusDeadline_ = 0;
+            KillTimer(window, kReturnFocusTimer);
+        } else {
+            if (lParam) inputGuard_.ObserveForeground(reinterpret_cast<HWND>(lParam));
+            if (!browserErrors_.empty()) PostMessageW(window, kBrowserErrorMessage, 0, 0);
             windowModes_.ReassertTopmost();
-        }
-        if (windowModes_.IsSeamlessMaximized()) {
-            RedrawWindow(window, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
         break;
     case WM_SYSCOMMAND:
@@ -650,13 +882,13 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             }
             return 0;
         }
-        if ((wParam & 0xFFF0U) == SC_MINIMIZE && state_.settings.useSystemTray) {
+        if ((wParam & 0xFFF0U) == SC_MINIMIZE && state_.settings.useSystemTray && trayIconAdded_) {
             SetHidden(true);
             return 0;
         }
         break;
     case WM_HOTKEY:
-        hotkeys_.HandleHotkeyMessage(static_cast<int>(wParam));
+        hotkeys_.HandleHotkeyMessage(static_cast<int>(wParam), lParam);
         return 0;
     case kMessageMouseHotkey:
         hotkeys_.HandleMouseMessage(wParam, lParam);
@@ -665,27 +897,57 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         hotkeys_.HandleKeyboardMessage(wParam, lParam);
         return 0;
     case kMessageInputFocusChanged:
-        SetTimer(window, kInputDebounceTimerId, 180, nullptr);
+        if (!SetTimer(window, kInputDebounceTimerId, 75, nullptr)) {
+            inputGuard_.ConsumePendingEvents();
+            inputGuard_.Refresh();
+        }
         return 0;
     case kMessageInputGuardResult:
-        inputGuard_.HandleAsyncResult(lParam);
+        inputGuard_.HandleAsyncResult();
         return 0;
     case kCloseTabMessage:
-        CloseTab(static_cast<int>(wParam));
+        if (static_cast<UINT_PTR>(lParam) == tabRevision_) CloseTab(static_cast<int>(wParam));
         return 0;
     case kDeferredNewTabMessage: {
-        std::unique_ptr<std::wstring> uri(reinterpret_cast<std::wstring*>(lParam));
-        if (uri && !uri->empty()) CreateNewTab(*uri, SuggestedTitleForUrl(*uri), true);
+        if (pendingPageActions_.empty()) return 0;
+        auto action = std::move(pendingPageActions_.front());
+        pendingPageActions_.pop_front();
+        if (shuttingDown_ || !action.Current(webViewGeneration_, navigation_, tabRevision_)) return 0;
+        if (action.index >= 0) CloseTab(action.index);
+        else if (!action.url.empty()) CreateNewTab(action.url, SuggestedTitleForUrl(action.url), true);
         return 0;
     }
+    case kFullscreenChangedMessage:
+        if (wParam == static_cast<WPARAM>(webViewGeneration_) && fullscreenMessagePending_) {
+            fullscreenMessagePending_ = false;
+            HandleWebFullscreenChanged();
+        }
+        return 0;
+    case kApplyFullscreenFitMessage:
+        ApplyPendingFullscreenFit();
+        return 0;
+    case kBrowserErrorMessage:
+        ShowNextBrowserError();
+        return 0;
     case kRecreateWebViewMessage:
-        RecreateWebView();
+        if (webViewRecoveryPending_ && wParam == static_cast<WPARAM>(webViewGeneration_)) RecreateWebView();
         return 0;
     case kShowRegistrationErrors:
         ShowHotkeyErrors();
         return 0;
     case WM_TIMER:
-        if (wParam == kHotkeyHoldTimerId) hotkeys_.Tick();
+        if (wParam == kTrayRetryTimerId) {
+            KillTimer(window, kTrayRetryTimerId);
+            RefreshTrayMode();
+            return 0;
+        }
+        if (wParam == kReturnFocusTimer) {
+            KillTimer(window, kReturnFocusTimer);
+            if (focusDeadline_ && GetTickCount64() < focusDeadline_)
+                TransferFocusAwayFromApplication();
+            else focusDeadline_ = 0;
+        }
+        else if (wParam == kHotkeyHoldTimerId) hotkeys_.Tick();
         else if (wParam == kImmersionTimerId) windowModes_.OnImmersionTimer();
         else if (wParam == kInputFallbackTimerId) {
             const ULONGLONG now = GetTickCount64();
@@ -707,6 +969,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             if (foregroundChanged) windowModes_.ReassertTopmost();
         }
         else if (wParam == kContentWaitTimerId) {
+            if (!waitDeadline_.Consume(GetTickCount64())) return 0;
             // This is only a configurable UI loading-indicator timeout,
             // not an automatic reload. A separate timer probes even when
             // ContentLoading arrived, because rendering can still be stuck.
@@ -725,13 +988,19 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             }
         }
         else if (wParam == kContentHealthTimerId) {
+            if (!healthDeadline_.Consume(GetTickCount64())) return 0;
             KillTimer(window, kContentHealthTimerId);
             logs_.Write("navigation.health_check_due",
                 "generation=" + std::to_string(webViewGeneration_));
             ProbeWebViewResponsiveness();
         }
         else if (wParam == kContentProbeTimerId) {
+            if (!probeDeadline_.Consume(GetTickCount64())) return 0;
             KillTimer(window, kContentProbeTimerId);
+            if (windowModes_.IsHidden() || IsIconic(window)) {
+                CancelHealthCheck();
+                return 0;
+            }
             if (contentProbePending_ && !shuttingDown_ && !webViewRecoveryPending_) {
                 contentProbePending_ = false;
                 ++contentProbeSerial_;
@@ -750,11 +1019,18 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE && windowModes_.IsWebFullscreen()) {
             ExecuteScript(L"if(document.fullscreenElement) document.exitFullscreen();");
+            ++fullscreenSerial_;
             windowModes_.LeaveWebFullscreen();
+            hotkeys_.SetImmersiveWebFullscreen(false);
             return 0;
         }
         break;
+    case WM_DISPLAYCHANGE:
+        windowModes_.RefreshDisplayGeometry();
+        return 0;
     case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA && windowModes_.IsSeamlessMaximized())
+            windowModes_.RefreshDisplayGeometry();
         if (theme_.RefreshSystemTheme()) ApplyThemeToAllWindows();
         return 0;
     case kTrayMessage:
@@ -769,13 +1045,17 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         }
         return 0;
     }
+    case kBrowserCommandMessage:
+        if (wParam == tabRevision_ && GetForegroundWindow() == window && !windowModes_.IsImmersive())
+            RunBrowserCommand(static_cast<BrowserCommand>(lParam));
+        return 0;
     case kShowExistingInstance:
         RestoreFromUserAction();
         return 0;
 #ifdef XIAOCHUANG_SMOKE_TEST
     case kSetWebTypingSmokeMessage:
-        webTyping_ = wParam != 0;
-        inputGuard_.SetWebTyping(webTyping_);
+        webTyping_.Reset();
+        inputGuard_.SetWebTyping(webTyping_.Update(0, wParam != 0));
         return 0;
     case kSetWebFullscreenSmokeMessage:
         if (wParam != 0) {
@@ -821,6 +1101,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         return webViewController_ ? webViewController_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) : E_FAIL;
 #endif
     case WM_CLOSE:
+        if (settingsWindow_ && IsWindowVisible(settingsWindow_)) SendMessageW(settingsWindow_, WM_CLOSE, 0, 0);
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
@@ -838,62 +1119,92 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
 void Application::PaintMainWindow() {
     PAINTSTRUCT paint{};
     HDC dc = BeginPaint(mainWindow_, &paint);
-    RECT client{};
-    GetClientRect(mainWindow_, &client);
-    theme_.FillBackground(dc, client, theme_.Palette().window);
-    if (IsWindowVisible(tabControl_)) {
-        RECT chrome{0, 0, client.right, chromeHeight_};
-        theme_.FillBackground(dc, chrome, theme_.Palette().chrome);
-        RECT navigation{0, tabRowHeight_, client.right, chromeHeight_};
-        theme_.FillBackground(dc, navigation, theme_.Palette().window);
-        RECT addressRect{};
-        GetWindowRect(addressEdit_, &addressRect);
-        MapWindowPoints(nullptr, mainWindow_, reinterpret_cast<POINT*>(&addressRect), 2);
-        InflateRect(&addressRect, Scale(10), Scale(4));
-        HPEN addressPen = CreatePen(PS_SOLID, 1, theme_.Palette().border);
-        HGDIOBJ addressOldPen = SelectObject(dc, addressPen);
-        HGDIOBJ oldBrush = SelectObject(dc, theme_.SurfaceBrush());
-        RoundRect(dc, addressRect.left, addressRect.top, addressRect.right, addressRect.bottom,
-                  Scale(14), Scale(14));
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, addressOldPen);
-        DeleteObject(addressPen);
-        HPEN pen = CreatePen(PS_SOLID, 1, theme_.Palette().border);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        MoveToEx(dc, 0, chromeHeight_ - 1, nullptr);
-        LineTo(dc, client.right, chromeHeight_ - 1);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
+    RECT background = paint.rcPaint;
+    if (background.top < chromeHeight_ && !windowModes_.IsImmersive()) {
+        RECT client{};
+        GetClientRect(mainWindow_, &client);
+        theme_.DrawBrowserFrame(dc, client.right, layout_, dpi_, GetFocus() == addressEdit_, waitingForTabContent_);
+        background.top = chromeHeight_;
     }
-    if (waitingForTabContent_) {
-        RECT loading{Scale(20), chromeHeight_ + Scale(20), client.right - Scale(20),
-                     client.bottom - Scale(20)};
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, theme_.Palette().secondaryText);
-        if (uiFont_) SelectObject(dc, uiFont_);
-        DrawTextW(dc, L"正在切换标签页…", -1, &loading,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    }
+    if (!IsRectEmpty(&background)) theme_.FillBackground(dc, background, theme_.Palette().window);
     EndPaint(mainWindow_, &paint);
+}
+
+void Application::DrawTabSlot(DRAWITEMSTRUCT item) {
+    const int slot = static_cast<int>(item.itemID);
+    const int index = firstTab_ + slot;
+    if (index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
+    const bool hot = hotTabSlot_ == slot;
+    if (hot) item.itemState |= ODS_HOTLIGHT;
+    theme_.DrawTab(item, FormatTabTitle(state_.tabs[static_cast<size_t>(index)].title),
+                   index == state_.currentTabIndex, dpi_, hot && hotTabClose_);
+}
+
+void Application::PaintTabStrip(HWND window, HDC dc) {
+    RECT client{};
+    if (!dc || !GetClientRect(window, &client) || IsRectEmpty(&client)) return;
+    // Keep the native tab item rects, hit testing and selection. Present the
+    // background, titles, close marks and hover state together in one blit.
+    theme_.PaintBuffered(dc, client.right, client.bottom, [&](HDC surface) {
+        theme_.FillBackground(surface, client, theme_.Palette().chrome);
+        const auto font = uiFont_ ? SelectObject(surface, uiFont_) : nullptr;
+        DRAWITEMSTRUCT item{};
+        item.hDC = surface;
+        const int count = std::min(layout_.slots, TabCtrl_GetItemCount(window));
+        for (int slot = 0; slot < count; ++slot) {
+            item.itemID = slot;
+            if (TabCtrl_GetItemRect(window, slot, &item.rcItem) && RectVisible(surface, &item.rcItem))
+                DrawTabSlot(item);
+        }
+        if (font) SelectObject(surface, font);
+    });
 }
 
 void Application::DrawOwnerItem(const DRAWITEMSTRUCT& item) {
     HGDIOBJ oldFont = nullptr;
-    if (uiFont_) oldFont = SelectObject(item.hDC, uiFont_);
+    const HWND parent = GetParent(item.hwndItem);
+    const UINT drawDpi = parent == settingsWindow_ || parent == settingsSheet_
+        ? settingsLayoutDpi_ : GetDpiForWindow(item.hwndItem);
+    const HFONT font = FontForDpi(drawDpi);
+    if (font) oldFont = SelectObject(item.hDC, font);
+    if (item.CtlID == SettingsJumpPanel) {
+        theme_.FillBackground(item.hDC, item.rcItem, theme_.Palette().window);
+        RECT rule = item.rcItem;
+        rule.top = rule.bottom - 1;
+        theme_.FillBackground(item.hDC, rule, theme_.Palette().border);
+        if (oldFont) SelectObject(item.hDC, oldFont);
+        return;
+    }
     if (item.CtlID == Tabs) {
-        const int index = static_cast<int>(item.itemID);
-        const std::wstring title = index >= 0 && index < static_cast<int>(state_.tabs.size())
-            ? FormatTabTitle(state_.tabs[static_cast<size_t>(index)].title) : L"新标签页";
-        theme_.DrawTab(item, title, index == TabCtrl_GetCurSel(tabControl_));
+        DRAWITEMSTRUCT draw = item;
+        RECT actual{};
+        if (TabCtrl_GetItemRect(tabControl_, item.itemID, &actual)) draw.rcItem = actual;
+        DrawTabSlot(draw);
         if (oldFont) SelectObject(item.hDC, oldFont);
         return;
     }
     wchar_t text[128]{};
     GetWindowTextW(item.hwndItem, text, static_cast<int>(std::size(text)));
-    const bool topChromeButton = GetParent(item.hwndItem) == mainWindow_ &&
-        (item.CtlID == AddTab || item.CtlID == Minimize || item.CtlID == Maximize || item.CtlID == Close);
-    theme_.DrawOwnerButton(item, text, item.CtlID == Go, item.CtlID == Close,
-                           topChromeButton ? theme_.Palette().chrome : theme_.Palette().window);
+    const bool topChromeButton = parent == mainWindow_ &&
+        (item.CtlID == TabList || item.CtlID == AddTab || item.CtlID == Minimize || item.CtlID == Maximize || item.CtlID == Close);
+    ButtonStyle style = ButtonStyle::Standard;
+    if (topChromeButton) style = item.CtlID == Close ? ButtonStyle::Close : ButtonStyle::Caption;
+    else if (item.CtlID == Go || item.CtlID == BookmarkSave || item.CtlID == PresetApply) style = ButtonStyle::Primary;
+    else if (item.CtlID == static_cast<UINT>(SettingsJumpBase + selectedSection_)) style = ButtonStyle::Primary;
+    else if (item.CtlID == Star && text[0] == L'★') style = ButtonStyle::Favorite;
+    else if (item.CtlID == BookmarkDelete || item.CtlID == PresetDelete) style = ButtonStyle::Delete;
+    DWORD_PTR hot = 0;
+    DRAWITEMSTRUCT draw = item;
+    if (GetWindowSubclass(item.hwndItem, ButtonHoverProc, kButtonHoverId, &hot) && hot)
+        draw.itemState |= ODS_HOTLIGHT;
+    if (parent == mainWindow_ && !item.rcItem.left && !item.rcItem.top) {
+        theme_.PaintBuffered(item.hDC, item.rcItem.right, item.rcItem.bottom, [&](HDC surface) {
+            draw.hDC = surface;
+            theme_.DrawOwnerButton(draw, text, style, drawDpi);
+        });
+    } else {
+        theme_.DrawOwnerButton(draw, text, style, drawDpi);
+    }
     if (oldFont) SelectObject(item.hDC, oldFont);
 }
 
@@ -931,7 +1242,7 @@ LRESULT Application::HitTest(LPARAM lParam) const {
         RECT tabs{};
         RECT addButton{};
         GetWindowRect(tabControl_, &tabs);
-        GetWindowRect(addTabButton_, &addButton);
+        GetWindowRect(IsWindowVisible(tabListButton_) ? tabListButton_ : addTabButton_, &addButton);
         MapWindowPoints(nullptr, mainWindow_, reinterpret_cast<POINT*>(&tabs), 2);
         MapWindowPoints(nullptr, mainWindow_, reinterpret_cast<POINT*>(&addButton), 2);
         if ((point.x >= Scale(1) && point.x < tabs.left - Scale(2)) ||
@@ -946,14 +1257,22 @@ LRESULT Application::HitTest(LPARAM lParam) const {
 LRESULT CALLBACK Application::AddressProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     auto* application = reinterpret_cast<Application*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (!application || !application->oldAddressProc_) return DefWindowProcW(window, message, wParam, lParam);
-    if (message == WM_KEYDOWN && wParam == VK_RETURN) {
-        application->NavigateAddressBar();
-        return 0;
+    if (message == WM_IME_STARTCOMPOSITION) application->composingAddress_ = true;
+    if (message == WM_IME_ENDCOMPOSITION) application->composingAddress_ = false;
+    if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        InvalidateRect(application->mainWindow_, &application->layout_.addressFrame, FALSE);
+        if (message == WM_KILLFOCUS) application->composingAddress_ = false;
     }
-    if (message == WM_CHAR && wParam == VK_RETURN) {
-        // A single-line EDIT beeps when it receives the translated Return
-        // character. Navigation already happened on WM_KEYDOWN, so consume it.
-        return 0;
+    if (!application->composingAddress_ && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        if (message == WM_KEYDOWN) {
+            if (wParam == VK_RETURN) application->NavigateAddressBar();
+            else {
+                application->SyncAddress(true);
+                application->ReturnToPage();
+            }
+            return 0;
+        }
+        if (message == WM_CHAR) return 0;
     }
     if ((message == WM_KEYDOWN && (wParam == 'A' || wParam == 'a') && (GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
         (message == WM_CHAR && wParam == 1)) {
@@ -985,12 +1304,57 @@ LRESULT CALLBACK Application::TabSubclassProc(HWND window, UINT message, WPARAM 
                                                UINT_PTR subclassId, DWORD_PTR referenceData) {
     auto* application = reinterpret_cast<Application*>(referenceData);
     if (!application) return DefSubclassProc(window, message, wParam, lParam);
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        application->PaintTabStrip(window, dc);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    if (message == WM_PRINTCLIENT) {
+        application->PaintTabStrip(window, reinterpret_cast<HDC>(wParam));
+        return 0;
+    }
     if (message == WM_NCHITTEST) {
         // The tab strip sits one pixel below the frame edge, so without this the
         // top border would only be draggable in the narrow gaps beside the tabs.
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         MapWindowPoints(nullptr, application->mainWindow_, &point, 1);
         if (application->ResizeHitTest(point) != HTCLIENT) return HTTRANSPARENT;
+    }
+    if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE) {
+        TCHITTESTINFO hit{};
+        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const int slot = message == WM_MOUSEMOVE ? TabCtrl_HitTest(window, &hit) : -1;
+        RECT rect{};
+        bool close = false;
+        if (slot >= 0 && TabCtrl_GetItemRect(window, slot, &rect)) {
+            const auto parts = CalculateTabParts(rect, application->dpi_,
+                application->firstTab_ + slot == application->state_.currentTabIndex);
+            close = PtInRect(&parts.close, hit.pt) != FALSE;
+        }
+        const int old = application->hotTabSlot_;
+        if (old != slot || close != application->hotTabClose_) {
+            if (slot >= 0 && old < 0) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+                TrackMouseEvent(&track);
+            }
+            application->hotTabSlot_ = slot;
+            application->hotTabClose_ = close;
+            if (application->hints_ && old >= 0) SendMessageW(application->hints_, TTM_UPDATE, 0, 0);
+            if (slot >= 0) InvalidateRect(window, &rect, FALSE);
+            if (old >= 0 && old != slot && TabCtrl_GetItemRect(window, old, &rect))
+                InvalidateRect(window, &rect, FALSE);
+        }
+    }
+    if (message == WM_MBUTTONUP) {
+        TCHITTESTINFO hit{};
+        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const int slot = TabCtrl_HitTest(window, &hit);
+        if (slot >= 0) PostMessageW(application->mainWindow_, kCloseTabMessage,
+            static_cast<WPARAM>(application->firstTab_ + slot), static_cast<LPARAM>(application->tabRevision_));
+        return 0;
     }
     if (message == WM_LBUTTONDOWN) {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1039,6 +1403,9 @@ LRESULT CALLBACK Application::BorderBandSubclassProc(HWND window, UINT message, 
 
 void Application::InitializeWebView() {
     if (shuttingDown_) return;
+    environmentStarted_ = GetTickCount64();
+    runtimeRenderMode_ = state_.settings.renderMode;
+    webViewVersion_.clear();
     const UINT64 generation = ++webViewGeneration_;
     logs_.Write("webview.environment.create_begin",
         "generation=" + std::to_string(generation) +
@@ -1046,21 +1413,21 @@ void Application::InitializeWebView() {
     auto options = Make<CoreWebView2EnvironmentOptions>();
     if (!options) {
         logs_.Write("webview.environment.options_failed");
-        ShowError(L"WebView2 初始化失败", L"无法创建 WebView2 环境选项。");
+        QueueBrowserError(L"WebView2 初始化失败", L"无法创建 WebView2 环境选项。");
         return;
     }
-    if (state_.settings.renderMode == RenderMode::SoftwareCompatibility) {
+    if (runtimeRenderMode_ == RenderMode::SoftwareCompatibility) {
         options->put_AdditionalBrowserArguments(L"--disable-gpu");
     }
     const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
-        nullptr, nullptr, options.Get(),
+        nullptr, (config_.Path().parent_path() / L"XiaoChuang.exe.WebView2").c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
             [this, generation](HRESULT environmentResult, ICoreWebView2Environment* environment) -> HRESULT {
                 if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 if (FAILED(environmentResult) || !environment) {
                     logs_.Write("webview.environment.failed",
                         "hr=" + std::to_string(static_cast<unsigned long>(environmentResult)));
-                    ShowError(L"WebView2 初始化失败",
+                    QueueBrowserError(L"WebView2 初始化失败",
                               L"请安装或修复 Microsoft Edge WebView2 Runtime。", environmentResult);
                     return S_OK;
                 }
@@ -1069,11 +1436,10 @@ void Application::InitializeWebView() {
                     "generation=" + std::to_string(generation));
                 wil::unique_cotaskmem_string version;
                 if (SUCCEEDED(environment->get_BrowserVersionString(&version)) && version) {
-                    webViewVersion_ = version.get();
+                    webViewVersion_ = RuntimeVersionNumber(version.get());
                 }
-                const HRESULT creationResult = environment->CreateCoreWebView2Controller(
-                    mainWindow_,
-                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                LogRuntimeState();
+                auto ready = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                         [this, generation](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
                             if (shuttingDown_ || generation != webViewGeneration_) {
                                 if (controller) controller->Close();
@@ -1082,7 +1448,7 @@ void Application::InitializeWebView() {
                             if (FAILED(controllerResult) || !controller) {
                                 logs_.Write("webview.controller.failed",
                                     "hr=" + std::to_string(static_cast<unsigned long>(controllerResult)));
-                                ShowError(L"WebView2 初始化失败", L"无法创建网页视图。", controllerResult);
+                                QueueBrowserError(L"WebView2 初始化失败", L"无法创建网页视图。", controllerResult);
                                 return S_OK;
                             }
                             webViewController_ = controller;
@@ -1090,10 +1456,15 @@ void Application::InitializeWebView() {
                                 "generation=" + std::to_string(generation));
                             if (FAILED(controller->get_CoreWebView2(&webView_)) || !webView_) {
                                 logs_.Write("webview.interface.failed");
-                                ShowError(L"WebView2 初始化失败", L"无法取得网页视图接口。");
+                                QueueBrowserError(L"WebView2 初始化失败", L"无法取得网页视图接口。");
                                 return S_OK;
                             }
 
+                            UINT32 browserPid = 0;
+                            webView_->get_BrowserProcessId(&browserPid);
+                            logs_.Write("webview.host.ready", "browser_pid=" + std::to_string(browserPid) +
+                                " elapsed_ms=" + std::to_string(GetTickCount64() - environmentStarted_));
+                            LogHostScale();
                             wil::com_ptr<ICoreWebView2Settings> settings;
                             if (SUCCEEDED(webView_->get_Settings(&settings)) && settings) {
                                 settings->put_IsScriptEnabled(TRUE);
@@ -1105,19 +1476,19 @@ void Application::InitializeWebView() {
                             ConfigureWebViewEvents();
                             const HRESULT zoomResult = webZoom_.Attach(controller, webView_.get());
                             if (FAILED(zoomResult)) {
-                                ShowError(L"网页缩放初始化失败", L"无法监听网页缩放变化。", zoomResult);
+                                QueueBrowserError(L"网页缩放初始化失败", L"无法监听网页缩放变化。", zoomResult);
                             }
                             webZoom_.Configure(state_.settings);
                             ResizeWebView();
                             LogWindowState("window.webview.bounds", "phase=controller_ready");
-                            webViewController_->put_IsVisible(windowModes_.IsHidden() ? FALSE : TRUE);
+                            SyncWebViewVisibility();
                             const HRESULT scriptResult = webView_->AddScriptToExecuteOnDocumentCreated(
                                 MediaBridge::BootstrapScript(),
                                 Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
                                     [this, generation](HRESULT result, PCWSTR) -> HRESULT {
                                         if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                                         if (FAILED(result)) {
-                                            ShowError(L"媒体控制初始化失败", L"网页仍可浏览，请重启小窗后重试。", result);
+                                            QueueBrowserError(L"媒体控制初始化失败", L"网页仍可浏览，请重启小窗后重试。", result);
                                         }
                                         logs_.Write("webview.bootstrap.done",
                                             "generation=" + std::to_string(generation) +
@@ -1129,41 +1500,136 @@ void Application::InitializeWebView() {
                             if (FAILED(scriptResult)) {
                                 logs_.Write("webview.bootstrap.submit_failed",
                                     "hr=" + std::to_string(static_cast<unsigned long>(scriptResult)));
-                                ShowError(L"媒体控制初始化失败", L"网页仍可浏览，请重启小窗后重试。", scriptResult);
+                                QueueBrowserError(L"媒体控制初始化失败", L"网页仍可浏览，请重启小窗后重试。", scriptResult);
                                 webViewReady_ = true;
                                 FinishInitialNavigation();
                             }
                             return S_OK;
-                        }).Get());
+                        });
+#ifdef XC_VISUAL
+                wil::com_ptr<ICoreWebView2Environment3> env3;
+                HRESULT creationResult = environment->QueryInterface(IID_PPV_ARGS(env3.put()));
+                if (SUCCEEDED(creationResult)) {
+                    creationResult = env3->CreateCoreWebView2CompositionController(mainWindow_,
+                        Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>(
+                            [this, generation, ready](HRESULT hr,
+                                ICoreWebView2CompositionController* composition) -> HRESULT {
+                                wil::com_ptr<ICoreWebView2Controller> controller;
+                                if (SUCCEEDED(hr)) hr = composition
+                                    ? composition->QueryInterface(IID_PPV_ARGS(controller.put())) : E_POINTER;
+                                if (shuttingDown_ || generation != webViewGeneration_) {
+                                    if (controller) controller->Close();
+                                    return S_OK;
+                                }
+                                if (SUCCEEDED(hr)) hr = visualHost_.Attach(mainWindow_, composition);
+                                if (FAILED(hr)) {
+                                    visualHost_.Reset();
+                                    if (controller) controller->Close();
+                                    return ready->Invoke(hr, nullptr);
+                                }
+                                logs_.Write("webview.host.attached", "actual=directcomposition");
+                                return ready->Invoke(S_OK, controller.get());
+                            }).Get());
+                }
+#else
+                const HRESULT creationResult = environment->CreateCoreWebView2Controller(
+                    mainWindow_, ready.Get());
+#endif
                 if (FAILED(creationResult)) {
                     logs_.Write("webview.controller.submit_failed",
                         "hr=" + std::to_string(static_cast<unsigned long>(creationResult)));
-                    ShowError(L"WebView2 初始化失败", L"无法创建网页视图。", creationResult);
+                    QueueBrowserError(L"WebView2 初始化失败", L"无法创建网页视图。", creationResult);
                 }
                 return S_OK;
             }).Get());
     if (FAILED(result)) {
         logs_.Write("webview.environment.submit_failed",
             "hr=" + std::to_string(static_cast<unsigned long>(result)));
-        ShowError(L"WebView2 初始化失败", L"无法启动 WebView2 环境。", result);
+        QueueBrowserError(L"WebView2 初始化失败", L"无法启动 WebView2 环境。", result);
     }
+}
+
+void Application::QueueBrowserError(const wchar_t* title, const wchar_t* message, HRESULT result) {
+    if (shuttingDown_ || !mainWindow_) return;
+    // WebView2 callbacks must return before a modal message loop starts.
+    // Store the error here so a failed PostMessage or window close leaks nothing.
+    browserErrors_.push_back({webViewGeneration_, title, message, result});
+    if (!showingBrowserError_ && browserErrors_.size() == 1)
+        PostMessageW(mainWindow_, kBrowserErrorMessage, 0, 0);
+}
+
+void Application::ShowNextBrowserError() {
+    if (shuttingDown_ || showingBrowserError_ || windowModes_.IsHidden() ||
+        windowModes_.IsImmersive() || IsIconic(mainWindow_) || GetForegroundWindow() != mainWindow_) return;
+    while (!browserErrors_.empty()) {
+        auto error = std::move(browserErrors_.front());
+        browserErrors_.pop_front();
+        if (error.generation != webViewGeneration_) continue;
+        showingBrowserError_ = true;
+        ShowError(error.title.c_str(), error.message.c_str(), error.result);
+        showingBrowserError_ = false;
+        if (!browserErrors_.empty()) PostMessageW(mainWindow_, kBrowserErrorMessage, 0, 0);
+        return;
+    }
+}
+
+void Application::QueuePageAction(int closeIndex, std::wstring url) {
+    if (!navigation_.ReadyForPageEvents() || shuttingDown_ || webViewRecoveryPending_) return;
+    pendingPageActions_.push_back({webViewGeneration_, navigation_.revision, tabRevision_, closeIndex, std::move(url)});
+    if (!PostMessageW(mainWindow_, kDeferredNewTabMessage, 0, 0)) pendingPageActions_.pop_back();
 }
 
 void Application::ConfigureWebViewEvents() {
     if (!webView_) return;
+    const auto generation = webViewGeneration_;
+    if (webViewController_) {
+        // Keep this synchronous WebView2 callback short. Move focus only
+        // after the browser has returned from accelerator processing.
+        webViewController_->add_AcceleratorKeyPressed(
+            Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+                [this, generation](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
+                    if (!args || shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                    UINT key = 0;
+                    COREWEBVIEW2_KEY_EVENT_KIND kind{};
+                    if (SUCCEEDED(args->get_KeyEventKind(&kind)) && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                        SUCCEEDED(args->get_VirtualKey(&key))) {
+                        const auto command = BrowserShortcut(key);
+                        COREWEBVIEW2_PHYSICAL_KEY_STATUS status{};
+                        if (command != BrowserCommand::None &&
+                            ((SUCCEEDED(args->get_PhysicalKeyStatus(&status)) && status.WasKeyDown) ||
+                             PostMessageW(mainWindow_, kBrowserCommandMessage, tabRevision_, static_cast<LPARAM>(command))))
+                            args->put_Handled(TRUE);
+                    }
+                    return S_OK;
+                }).Get(), &acceleratorToken_);
+    }
     webView_->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            [this, generation](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
 #ifdef XIAOCHUANG_SMOKE_TEST
                 smokeNavigationComplete_ = false;
 #endif
-                hotkeys_.CancelActiveGesture();
-                inputGuard_.SetWebTyping(false);
                 UINT64 navigationId = 0;
+                BOOL redirected = FALSE;
+                wil::unique_cotaskmem_string uri;
                 if (args) {
                     args->get_NavigationId(&navigationId);
-                    if (waitingForTabContent_) waitingNavigationId_ = navigationId;
+                    args->get_IsRedirected(&redirected);
+                    if (navigation_.awaitingStart) args->get_Uri(&uri);
                 }
+                const bool alreadyScheduled = (navigation_.awaitingStart || redirected) && healthDeadline_.due;
+                if (!navigation_.Started(navigationId, redirected != FALSE,
+                                          uri ? NormalizeComparableUrl(uri.get()) : std::wstring{})) {
+                    logs_.Write("navigation.start.superseded", "id=" + std::to_string(navigationId));
+                    return S_OK;
+                }
+                hotkeys_.CancelActiveGesture();
+                if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
+                webTyping_.Reset();
+                inputGuard_.SetWebTyping(false);
+                ++fullscreenSerial_;
+                if (!alreadyScheduled) ScheduleHealthCheck();
                 logs_.Write("navigation.start",
                     "generation=" + std::to_string(webViewGeneration_) +
                     " id=" + std::to_string(navigationId) +
@@ -1172,23 +1638,21 @@ void Application::ConfigureWebViewEvents() {
             }).Get(), &navigationStartingToken_);
     webView_->add_ContentLoading(
         Callback<ICoreWebView2ContentLoadingEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
+            [this, generation](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 UINT64 navigationId = 0;
                 if (args) args->get_NavigationId(&navigationId);
                 logs_.Write("navigation.content_loading",
                     "generation=" + std::to_string(webViewGeneration_) +
                     " id=" + std::to_string(navigationId));
-                if (!waitingForTabContent_ ||
-                    (waitingNavigationId_ != 0 && navigationId != waitingNavigationId_)) return S_OK;
-                EndContentWait();
+                if (!navigation_.Committed(navigationId)) return S_OK;
+                if (waitingForTabContent_) EndContentWait();
                 return S_OK;
             }).Get(), &contentLoadingToken_);
     webView_->add_NavigationCompleted(
         Callback<ICoreWebView2NavigationCompletedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-#ifdef XIAOCHUANG_SMOKE_TEST
-                smokeNavigationComplete_ = true;
-#endif
+            [this, generation](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 UINT64 navigationId = 0;
                 BOOL succeeded = FALSE;
                 COREWEBVIEW2_WEB_ERROR_STATUS errorStatus = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
@@ -1202,96 +1666,120 @@ void Application::ConfigureWebViewEvents() {
                     " id=" + std::to_string(navigationId) +
                     " success=" + std::to_string(succeeded ? 1 : 0) +
                     " web_error=" + std::to_string(static_cast<int>(errorStatus)));
-                if (waitingForTabContent_ && waitingNavigationId_ != 0 &&
-                    navigationId != waitingNavigationId_) return S_OK;
+                if (!navigation_.Committed(navigationId)) return S_OK;
+                if (!succeeded && errorStatus == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                    if (waitingForTabContent_) EndContentWait();
+                    return S_OK;
+                }
+#ifdef XIAOCHUANG_SMOKE_TEST
+                smokeNavigationComplete_ = true;
+#endif
                 if (waitingForTabContent_) {
                     EndContentWait();
                 }
+                const auto revision = navigation_.revision;
                 wil::unique_cotaskmem_string source;
-                if (webView_ && SUCCEEDED(webView_->get_Source(&source)) && source) {
+                if (webView_ && SUCCEEDED(webView_->get_Source(&source)) && source &&
+                    generation == webViewGeneration_ && revision == navigation_.revision)
                     UpdateCurrentTabUrl(source.get());
-                }
                 wil::unique_cotaskmem_string title;
-                if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title) {
+                if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title &&
+                    generation == webViewGeneration_ && revision == navigation_.revision)
                     UpdateCurrentTabTitle(title.get());
-                }
                 return S_OK;
             }).Get(), &navigationCompletedToken_);
     webView_->add_SourceChanged(
         Callback<ICoreWebView2SourceChangedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
-                if (waitingForTabContent_) return S_OK;
+            [this, generation](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                BOOL newDocument = TRUE;
+                if (args) args->get_IsNewDocument(&newDocument);
+                if (newDocument && !navigation_.ReadyForPageEvents()) return S_OK;
+                const auto revision = navigation_.revision;
                 wil::unique_cotaskmem_string source;
-                if (webView_ && SUCCEEDED(webView_->get_Source(&source)) && source) {
-                    UpdateCurrentTabUrl(source.get());
-                }
+                if (!webView_ || FAILED(webView_->get_Source(&source)) || !source ||
+                    generation != webViewGeneration_ || revision != navigation_.revision) return S_OK;
+                if (!newDocument && !navigation_.SameDocument(NormalizeComparableUrl(source.get()))) return S_OK;
+                if (waitingForTabContent_) EndContentWait();
+                UpdateCurrentTabUrl(source.get());
                 return S_OK;
             }).Get(), &sourceChangedToken_);
     webView_->add_DocumentTitleChanged(
         Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
-            [this](ICoreWebView2*, IUnknown*) -> HRESULT {
-                if (waitingForTabContent_) return S_OK;
+            [this, generation](ICoreWebView2*, IUnknown*) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                if (!navigation_.ReadyForPageEvents()) return S_OK;
+                const auto revision = navigation_.revision;
                 wil::unique_cotaskmem_string title;
-                if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title) {
+                if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title &&
+                    generation == webViewGeneration_ && revision == navigation_.revision) {
                     UpdateCurrentTabTitle(title.get());
                 }
                 return S_OK;
             }).Get(), &titleChangedToken_);
     webView_->add_WebMessageReceived(
         Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                wil::unique_cotaskmem_string message;
-                if (args && SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message) {
-                    HandleWebMessage(message.get());
-                }
+            [this, generation](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                HandleWebMessage(args, 0);
                 return S_OK;
             }).Get(), &webMessageToken_);
+    wil::com_ptr<ICoreWebView2_4> frames;
+    if (SUCCEEDED(webView_->QueryInterface(IID_PPV_ARGS(frames.put())))) {
+        const auto hr = frames->add_FrameCreated(
+            Callback<ICoreWebView2FrameCreatedEventHandler>(
+                [this, generation](ICoreWebView2*, ICoreWebView2FrameCreatedEventArgs* args) -> HRESULT {
+                    ObserveWebFrame(args, generation);
+                    return S_OK;
+                }).Get(), &frameCreatedToken_);
+        if (FAILED(hr)) logs_.Write("webview.frames.unavailable", "hr=" + std::to_string(hr));
+    }
     const HRESULT fullscreenRegistration = webView_->add_ContainsFullScreenElementChanged(
         Callback<ICoreWebView2ContainsFullScreenElementChangedEventHandler>(
-            [this](ICoreWebView2*, IUnknown*) -> HRESULT {
-                HandleWebFullscreenChanged();
+            [this, generation](ICoreWebView2*, IUnknown*) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                QueueFullscreenUpdate();
                 return S_OK;
             }).Get(), &fullscreenToken_);
     if (FAILED(fullscreenRegistration)) {
-        ShowError(L"WebView2 全屏事件初始化失败",
+        QueueBrowserError(L"WebView2 全屏事件初始化失败",
                   L"网页仍可在小窗内容区全屏，但 Esc 恢复和自动比例调整可能不可用。",
                   fullscreenRegistration);
     }
     webView_->add_NewWindowRequested(
         Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+            [this, generation](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 wil::unique_cotaskmem_string uri;
                 if (args && SUCCEEDED(args->get_Uri(&uri)) && uri) {
                     args->put_Handled(TRUE);
                     if (IsSupportedWebNavigationUrl(uri.get())) {
-                        auto deferredUri = std::make_unique<std::wstring>(uri.get());
-                        if (PostMessageW(mainWindow_, kDeferredNewTabMessage, 0,
-                                         reinterpret_cast<LPARAM>(deferredUri.get()))) {
-                            deferredUri.release();
-                        }
+                        QueuePageAction(-1, uri.get());
                     }
                 }
                 return S_OK;
             }).Get(), &newWindowToken_);
     webView_->add_WindowCloseRequested(
         Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
-            [this](ICoreWebView2*, IUnknown*) -> HRESULT {
-                PostMessageW(mainWindow_, kCloseTabMessage,
-                             static_cast<WPARAM>(state_.currentTabIndex), 0);
+            [this, generation](ICoreWebView2*, IUnknown*) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
+                QueuePageAction(state_.currentTabIndex);
                 return S_OK;
             }).Get(), &windowCloseToken_);
     wil::com_ptr<ICoreWebView2_4> webView4;
     if (webView_.try_query_to(&webView4) && webView4) {
         webView4->add_DownloadStarting(
             Callback<ICoreWebView2DownloadStartingEventHandler>(
-                [this](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs*) -> HRESULT {
+                [this, generation](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs*) -> HRESULT {
+                    if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                     EndContentWait();
                     return S_OK;
                 }).Get(), &downloadToken_);
     }
     webView_->add_ProcessFailed(
         Callback<ICoreWebView2ProcessFailedEventHandler>(
-            [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+            [this, generation](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                 if (args) args->get_ProcessFailedKind(&kind);
                 HandleProcessFailure(kind);
@@ -1301,37 +1789,68 @@ void Application::ConfigureWebViewEvents() {
 
 void Application::FinishInitialNavigation() {
     if (!webView_) return;
+    LogRuntimeState();
     if (state_.tabs.empty()) {
         state_.tabs.push_back({SuggestedTitleForUrl(state_.settings.homeUrl), state_.settings.homeUrl});
     }
     state_.currentTabIndex = std::clamp(state_.currentTabIndex, 0,
         static_cast<int>(state_.tabs.size()) - 1);
     RebuildTabControl();
-    NavigateTo(state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url);
+    NavigateTo(state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url, false, true);
 }
 
-void Application::ResizeWebView() {
-    if (!webViewController_ || !mainWindow_) return;
-    RECT bounds{};
-    GetClientRect(mainWindow_, &bounds);
-    bounds.top = IsWindowVisible(tabControl_) ? chromeHeight_ : 0;
-    // The WebView2 host is a child HWND that answers WM_NCHITTEST with HTCLIENT
-    // for every pixel it owns, so the frame only receives the mouse over the
-    // pixels the WebView does not cover. Leaving the resize border to the frame
-    // is what makes the left, right and bottom edges draggable at all. Immersion
-    // shows the page full-bleed and its window is already the content rectangle,
-    // and a seamless-maximized window has no reachable border either.
-    const int edge = windowModes_.IsImmersive() ? 0 : windowModes_.ContentBorder();
-    if (edge > 0) {
-        bounds.left += edge;
-        bounds.right -= edge;
-        bounds.bottom -= edge;
-        bounds.left = std::min(bounds.left, bounds.right);
-        bounds.bottom = std::max(bounds.bottom, bounds.top);
+void Application::LogHostScale() {
+    if (!webViewController_) return;
+    wil::com_ptr<ICoreWebView2Controller3> controller;
+    double scale = 0;
+    const bool available = SUCCEEDED(webViewController_->QueryInterface(IID_PPV_ARGS(controller.put()))) &&
+        SUCCEEDED(controller->get_RasterizationScale(&scale));
+    logs_.Write("webview.host.scale", "dpi=" + std::to_string(GetDpiForWindow(mainWindow_)) +
+        " raster=" + (available ? std::to_string(scale) : "unknown"));
+}
+
+void Application::SyncWebViewVisibility() {
+    if (!webViewController_) return;
+    const bool visible = ShouldRenderWebView(windowModes_.IsHidden(), minimized_ || IsIconic(mainWindow_),
+                                              state_.settings.backgroundMediaHotkeys);
+    if (webViewVisible_ == visible) return;
+    const auto generation = webViewGeneration_;
+    const HRESULT hr = webViewController_->put_IsVisible(visible ? TRUE : FALSE);
+    if (generation != webViewGeneration_) return;
+    if (SUCCEEDED(hr)) webViewVisible_ = visible;
+    else {
+        webViewVisible_.reset();
+        logs_.Write("webview.visibility.failed", "hr=" + std::to_string(hr));
     }
-    if (bounds.bottom < bounds.top) bounds.bottom = bounds.top;
-    webViewController_->put_Bounds(bounds);
-    webViewController_->NotifyParentWindowPositionChanged();
+}
+
+void Application::ResizeWebView(const RECT* knownClient) {
+    if (!webViewController_ || !mainWindow_ || IsIconic(mainWindow_)) return;
+    RECT client{};
+    if (knownClient) client = *knownClient;
+    else if (!GetClientRect(mainWindow_, &client)) return;
+    if (IsRectEmpty(&client)) return;
+    const RECT bounds = BrowserContentBounds(client, windowModes_.IsImmersive(),
+                                             windowModes_.ContentBorder(), chromeHeight_);
+    webViewBounds_.Update(bounds, [this](const RECT& target) {
+        const auto controller = webViewController_;
+        if (!controller || shuttingDown_ || minimized_) return false;
+        const auto generation = webViewGeneration_;
+        const HRESULT result = controller->put_Bounds(target);
+        if (generation != webViewGeneration_) return false;
+        if (FAILED(result)) {
+            logs_.Write("webview.bounds.failed", "hr=" + std::to_string(result));
+            return false;
+        }
+#ifdef XC_VISUAL
+        const HRESULT commit = visualHost_.Resize(target);
+        if (FAILED(commit)) {
+            logs_.Write("webview.visual.resize_failed", "hr=" + std::to_string(commit));
+            return false;
+        }
+#endif
+        return true;
+    });
 }
 
 void Application::ExecuteScript(const std::wstring& script) {
@@ -1369,82 +1888,224 @@ void Application::ExecuteMediaAction(HotkeyAction action, HotkeyGesture gesture)
     ExecuteScript(MediaBridge::CommandScript(command, state_.settings.holdPlaybackRate));
 }
 
-void Application::RequestMediaDiagnostics() {
-    std::wstring base = BuildSystemDiagnostics(state_, webViewVersion_, windowModes_.Mode());
-    base += L"Hotkey manager: ";
-    base += hotkeysStarted_ ? L"started\r\n" : L"startup incomplete\r\n";
-    base += L"Input guard: ";
-    base += inputGuardStarted_ ? L"started, " : L"startup incomplete, ";
-    base += inputGuard_.StatusText() + L"\r\n";
-    base += L"UI heartbeat maximum delay: " + std::to_wstring(maximumHeartbeatDelay_) + L" ms\r\n";
-    if (!webView_) {
-        const bool copied = CopyTextToClipboard(mainWindow_, base);
-        MessageBoxW(settingsWindow_ ? settingsWindow_ : mainWindow_,
-                    (base + (copied ? L"\n\n诊断信息已复制到剪贴板。" :
-                                      L"\n\n无法写入剪贴板，请稍后重试。")).c_str(),
-                    L"小窗浏览器诊断", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    webView_->ExecuteScript(MediaBridge::DiagnosticScript().c_str(),
-        Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-            [this, base = std::move(base)](HRESULT result, PCWSTR value) -> HRESULT {
-                std::wstring report = base;
-                report += L"\n活动媒体: ";
-                report += SUCCEEDED(result) && value ? DecodeExecuteScriptString(value) : L"无法读取";
-                const bool copied = CopyTextToClipboard(mainWindow_, report);
-                MessageBoxW(settingsWindow_ ? settingsWindow_ : mainWindow_,
-                            (report + (copied ? L"\n\n诊断信息已复制到剪贴板。" :
-                                                L"\n\n无法写入剪贴板，请稍后重试。")).c_str(),
-                            L"小窗浏览器诊断", MB_OK | MB_ICONINFORMATION);
-                return S_OK;
-            }).Get());
+void Application::LogRuntimeState() {
+    logs_.Write("diagnostics.runtime",
+        HostLogFields(hostConfigured_, webViewReady_, webViewVersion_, runtimeRenderMode_, state_.settings.renderMode) +
+        " dpi=" + std::to_string(dpi_) + " mode=" + ModeLog(windowModes_.Mode()) +
+        " hotkey_errors=" + std::to_string(hotkeys_.RegistrationErrors().size()) +
+        " input_ready=" + std::to_string(inputGuardStarted_ ? 1 : 0) +
+        " max_delay_ms=" + std::to_string(maximumHeartbeatDelay_));
 }
 
-void Application::HandleWebMessage(const std::wstring& message) {
-    if (message == L"MWB_TYPING:1") {
-        webTyping_ = true;
-        inputGuard_.SetWebTyping(true);
-    } else if (message == L"MWB_TYPING:0") {
-        webTyping_ = false;
-        inputGuard_.SetWebTyping(false);
+void Application::LogFeedback(const wchar_t* message) {
+    if (!settingsWindow_ || shuttingDown_ || !settingsControls_.diagnostics) return;
+    KillTimer(settingsWindow_, kLogFeedbackTimerId);
+    logFeedbackDeadline_.Cancel();
+    if (message && IsWindowVisible(settingsWindow_) &&
+        SetTimer(settingsWindow_, kLogFeedbackTimerId, 2400, nullptr)) {
+        logFeedbackDeadline_.Arm(GetTickCount64(), 2400);
+        SetTextIfChanged(settingsControls_.diagnostics, message);
+    } else {
+        SetTextIfChanged(settingsControls_.diagnostics, kLogMenuLabel);
     }
+}
+
+void Application::ShowLogMenu() {
+    RECT button{};
+    if (!settingsWindow_ || !GetWindowRect(settingsControls_.diagnostics, &button)) return;
+    StopSettingsScroll();
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) { OpenLogFolder(); return; }
+    const bool pending = statsDeadline_.due != 0;
+    const bool ready = webViewReady_ && webView_ && navigation_.ReadyForPageEvents();
+    AppendMenuW(menu, MF_STRING, SettingsDiagnostics, L"打开日志文件夹");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (pending || !ready ? MF_GRAYED : 0), SettingsReadStats,
+                pending ? L"正在读取视频统计…" : L"记录视频统计到日志");
+    AppendMenuW(menu, MF_STRING | (pending ? MF_GRAYED : 0), SettingsCopyStats, L"复制诊断摘要");
+    TPMPARAMS popup{sizeof(popup), button};
+    const int command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                         button.left, button.bottom, settingsWindow_, &popup);
+    DestroyMenu(menu);
+    if (!settingsWindow_ || !IsWindowVisible(settingsWindow_) || shuttingDown_) return;
+    if (command == SettingsDiagnostics) OpenLogFolder();
+    else if (command == SettingsReadStats) RequestMediaDiagnostics();
+    else if (command == SettingsCopyStats) CopyStatusSummary();
+}
+
+void Application::SetVideoSnapshot(std::wstring value, std::string_view fields, const wchar_t* feedback) {
+    ++statsSerial_;
+    const bool pending = statsDeadline_.due != 0;
+    if (pending && settingsWindow_) KillTimer(settingsWindow_, kStatsTimerId);
+    statsDeadline_.Cancel();
+    videoSnapshot_ = std::move(value);
+    if (!fields.empty()) {
+        const bool saved = logs_.Write("diagnostics.video", fields);
+        LogFeedback(saved ? feedback : L"日志写入失败");
+    } else if (pending) {
+        logs_.Write("diagnostics.video", "result=canceled");
+        LogFeedback(L"已取消记录");
+    }
+}
+
+void Application::RequestMediaDiagnostics() {
+    if (!settingsWindow_ || statsDeadline_.due) return;
+    SetVideoSnapshot();
+    if (!webViewReady_ || !webView_ || !navigation_.ReadyForPageEvents()) {
+        LogFeedback(L"请稍后重试");
+        return;
+    }
+    LogRuntimeState();
+    const auto serial = statsSerial_;
+    const auto generation = webViewGeneration_;
+    const auto revision = navigation_.revision;
+    if (!SetTimer(settingsWindow_, kStatsTimerId, 2500, nullptr)) {
+        SetVideoSnapshot(L"未能读取视频统计", "result=timer_failed", L"读取失败");
+        return;
+    }
+    statsDeadline_.Arm(GetTickCount64(), 2500);
+    LogFeedback(nullptr);
+    SetTextIfChanged(settingsControls_.diagnostics, L"正在记录…");
+    const HRESULT hr = webView_->ExecuteScript(MediaBridge::DiagnosticScript().c_str(),
+        Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [this, serial, generation, revision](HRESULT result, PCWSTR value) -> HRESULT {
+                if (shuttingDown_ || serial != statsSerial_ || !settingsWindow_) return S_OK;
+                if (generation != webViewGeneration_ || revision != navigation_.revision) {
+                    SetVideoSnapshot();
+                } else if (SUCCEEDED(result) && value && wcsnlen_s(value, 97) <= 96) {
+                    auto report = ParseVideoReport(value);
+                    const auto note = report.status == VideoReport::Status::Sample ? L"已写入日志" :
+                        report.status == VideoReport::Status::NoVideo ? L"未检测到视频" : L"无法读取统计";
+                    SetVideoSnapshot(std::move(report.text), report.fields, note);
+                } else {
+                    SetVideoSnapshot(L"无法读取视频统计", "result=read_failed", L"无法读取统计");
+                }
+                return S_OK;
+            }).Get());
+    if (FAILED(hr) && serial == statsSerial_)
+        SetVideoSnapshot(L"无法提交统计请求", "result=submit_failed", L"请稍后重试");
+}
+
+void Application::CopyStatusSummary() {
+    if (!settingsWindow_) return;
+    LogRuntimeState();
+    std::wstring report = BuildSystemDiagnostics(state_, webViewVersion_, windowModes_.Mode());
+    report += L"宿主请求　";
+    report += kHostLabel;
+    report += hostConfigured_ ? L"　实际模式未确认" : L"　请求配置失败";
+    report += webViewReady_ ? L"\r\n网页视图已就绪" : L"\r\n网页视图尚未就绪";
+    report += runtimeRenderMode_ == RenderMode::SoftwareCompatibility ? L"　软件兼容配置\r\n" : L"　自动 GPU 配置\r\n";
+    if (!videoSnapshot_.empty()) report += L"最近一次主页面视频统计　" + videoSnapshot_ + L"\r\n";
+    report += L"主窗口 DPI　" + std::to_wstring(dpi_);
+    report += hotkeysStarted_ ? L"\r\n热键管理已启动" : L"\r\n热键管理启动不完整";
+    report += L"　冲突数 " + std::to_wstring(hotkeys_.RegistrationErrors().size());
+    report += inputGuardStarted_ ? L"\r\n输入保护已启动　" : L"\r\n输入保护启动不完整　";
+    report += inputGuard_.StatusText();
+    report += L"\r\n最长心跳间隔 " + std::to_wstring(maximumHeartbeatDelay_) + L" ms\r\n";
+    LogFeedback(CopyTextToClipboard(settingsWindow_, report) ? L"已复制摘要" : L"剪贴板忙");
+}
+
+void Application::HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args, UINT64 frame) {
+    if (!args || !navigation_.ReadyForPageEvents()) return;
+    wil::unique_cotaskmem_string value;
+    if (FAILED(args->TryGetWebMessageAsString(&value)) || !value) return;
+    const std::wstring_view message(value.get(), wcsnlen_s(value.get(), 13));
+    if (message == L"MWB_TYPING:1" || message == L"MWB_TYPING:0")
+        inputGuard_.SetWebTyping(webTyping_.Update(frame, message.back() == L'1'));
+}
+
+void Application::ObserveWebFrame(ICoreWebView2FrameCreatedEventArgs* args, UINT64 generation) {
+    if (shuttingDown_ || generation != webViewGeneration_ || !args) return;
+    wil::com_ptr<ICoreWebView2Frame> frame;
+    wil::com_ptr<ICoreWebView2Frame2> messages;
+    if (FAILED(args->get_Frame(frame.put())) || !frame ||
+        FAILED(frame->QueryInterface(IID_PPV_ARGS(messages.put())))) return;
+    const auto id = ++nextFrameId_;
+    // The frame owns these handlers until destruction. Retaining a COM frame
+    // in a handler or keeping a list of every frame would prolong its life.
+    EventRegistrationToken token{};
+    if (FAILED(frame->add_Destroyed(Callback<ICoreWebView2FrameDestroyedEventHandler>(
+        [this, generation, id](ICoreWebView2Frame*, IUnknown*) -> HRESULT {
+            if (!shuttingDown_ && generation == webViewGeneration_ && webTyping_.owner == id)
+                inputGuard_.SetWebTyping(webTyping_.Update(id, false));
+            return S_OK;
+        }).Get(), &token))) return;
+    messages->add_WebMessageReceived(Callback<ICoreWebView2FrameWebMessageReceivedEventHandler>(
+        [this, generation, id](ICoreWebView2Frame*, ICoreWebView2WebMessageReceivedEventArgs* message) -> HRESULT {
+            if (!shuttingDown_ && generation == webViewGeneration_) HandleWebMessage(message, id);
+            return S_OK;
+        }).Get(), &token);
+    wil::com_ptr<ICoreWebView2Frame7> children;
+    if (SUCCEEDED(frame->QueryInterface(IID_PPV_ARGS(children.put())))) {
+        children->add_FrameCreated(Callback<ICoreWebView2FrameChildFrameCreatedEventHandler>(
+            [this, generation](ICoreWebView2Frame*, ICoreWebView2FrameCreatedEventArgs* child) -> HRESULT {
+                ObserveWebFrame(child, generation);
+                return S_OK;
+            }).Get(), &token);
+    }
+}
+
+void Application::QueueFullscreenUpdate() {
+    // Coalesce event bursts. Query the current state after the callback returns
+    // and never resize the HWND from an ExecuteScript completion handler.
+    if (!webView_ || shuttingDown_) return;
+    ++fullscreenSerial_;
+    pendingVideoFit_.reset();
+    if (!fullscreenMessagePending_)
+        fullscreenMessagePending_ = PostMessageW(mainWindow_, kFullscreenChangedMessage,
+                                                  static_cast<WPARAM>(webViewGeneration_), 0) != FALSE;
 }
 
 void Application::HandleWebFullscreenChanged() {
-    if (!webView_) return;
+    if (!webView_ || shuttingDown_) return;
+    const auto serial = fullscreenSerial_;
     BOOL fullscreen = FALSE;
-    if (SUCCEEDED(webView_->get_ContainsFullScreenElement(&fullscreen))) {
-        if (!fullscreen) {
+    if (FAILED(webView_->get_ContainsFullScreenElement(&fullscreen)) ||
+        serial != fullscreenSerial_ || !webView_) return;
+    if (!fullscreen) {
+        if (windowModes_.IsWebFullscreen()) {
             windowModes_.LeaveWebFullscreen();
-            hotkeys_.SetImmersiveWebFullscreen(false);
             LogWindowState("window.fullscreen.exit");
-            return;
         }
-
+        hotkeys_.SetImmersiveWebFullscreen(false);
+        return;
+    }
+    if (!windowModes_.IsWebFullscreen()) {
         windowModes_.EnterWebFullscreen();
         LogWindowState("window.fullscreen.enter");
-        hotkeys_.SetImmersiveWebFullscreen(windowModes_.IsImmersive());
-        if (!state_.settings.autoFitVideoFullscreen) return;
-        static constexpr wchar_t script[] = LR"JS((()=>{
-const root=document.fullscreenElement;if(!root)return 0;
-let video=root.matches&&root.matches('video')?root:(root.querySelector?root.querySelector('video'):null);
-if(!video){video=[...document.querySelectorAll('video')].filter(v=>{const r=v.getBoundingClientRect();return r.width>0&&r.height>0}).sort((a,b)=>{const x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return y.width*y.height-x.width*x.height})[0]}
-const width=(video&&(video.videoWidth||video.clientWidth))||root.clientWidth||0;
-const height=(video&&(video.videoHeight||video.clientHeight))||root.clientHeight||0;
-return width>0&&height>0?width/height:0})())JS";
-        webView_->ExecuteScript(script,
-            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                [this](HRESULT result, PCWSTR value) -> HRESULT {
-                    if (FAILED(result) || !value) return S_OK;
-                    wchar_t* end = nullptr;
-                    const double aspectRatio = wcstod(value, &end);
-                    if (end != value && std::isfinite(aspectRatio)) {
-                        windowModes_.FitWebFullscreenAspect(aspectRatio);
-                        LogWindowState("window.fullscreen.fit",
-                            "aspect=" + std::to_string(aspectRatio));
-                    }
+    }
+    hotkeys_.SetImmersiveWebFullscreen(windowModes_.IsImmersive());
+    if (!state_.settings.autoFitVideoFullscreen || windowDragActive_) return;
+    const auto hr = webView_->ExecuteScript(MediaBridge::FullscreenAspectScript(),
+        Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [this, serial](HRESULT result, PCWSTR value) -> HRESULT {
+                if (FAILED(result) || !value || shuttingDown_ ||
+                    !IsCurrentFullscreenFit(serial, fullscreenSerial_, windowModes_.IsWebFullscreen(),
+                                            state_.settings.autoFitVideoFullscreen)) return S_OK;
+                wchar_t* end = nullptr;
+                const double aspect = wcstod(value, &end);
+                if (end == value || *end || !(aspect > 0.1 && aspect < 10.0)) {
+                    logs_.Write("window.fullscreen.aspect_unavailable");
                     return S_OK;
-                }).Get());
+                }
+                pendingVideoFit_ = PendingVideoFit{serial, aspect};
+                if (!PostMessageW(mainWindow_, kApplyFullscreenFitMessage, 0, 0)) pendingVideoFit_.reset();
+                return S_OK;
+            }).Get());
+    if (FAILED(hr)) logs_.Write("window.fullscreen.aspect_failed", "hr=" + std::to_string(hr));
+}
+
+void Application::ApplyPendingFullscreenFit() {
+    if (!pendingVideoFit_ || shuttingDown_) return;
+    const auto fit = *pendingVideoFit_;
+    const auto action = fit.Next(fullscreenSerial_, windowModes_.IsWebFullscreen(),
+        state_.settings.autoFitVideoFullscreen, windowModes_.Mode(),
+        minimized_ || IsIconic(mainWindow_), windowDragActive_);
+    if (action == PendingVideoFit::Action::Wait) return;
+    pendingVideoFit_.reset();
+    if (action == PendingVideoFit::Action::Apply) {
+        windowModes_.FitWebFullscreenAspect(fit.aspect);
+        LogWindowState("window.fullscreen.fit", "aspect=" + std::to_string(fit.aspect));
     }
 }
 
@@ -1452,27 +2113,63 @@ void Application::HandleProcessFailure(COREWEBVIEW2_PROCESS_FAILED_KIND kind) {
     logs_.Write("webview.process_failed",
         "kind=" + std::to_string(static_cast<int>(kind)) +
         " generation=" + std::to_string(webViewGeneration_));
-    hotkeys_.CancelActiveGesture();
-    EndContentWait();
-    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+    // GPU and utility processes restart in the runtime. An isolated iframe
+    // crash or transient unresponsiveness should not tear down a healthy video.
+    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE ||
         kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED) {
-        logs_.Write("webview.process_failed.reload_requested");
-        if (webView_) webView_->Reload();
+        if (!healthDeadline_.due && !contentProbePending_) ScheduleHealthCheck();
         return;
+    }
+    if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
+        kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) return;
+    hotkeys_.CancelActiveGesture();
+    webTyping_.Reset();
+    inputGuard_.SetWebTyping(false);
+    EndContentWait();
+    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+        logs_.Write("webview.process_failed.reload_requested");
+        if (webView_ && SUCCEEDED(webView_->Reload())) {
+            ScheduleHealthCheck();
+            return;
+        }
+        logs_.Write("webview.process_failed.reload_failed");
     }
     RequestWebViewRecovery();
 }
 
 void Application::RequestWebViewRecovery() {
     if (shuttingDown_ || webViewRecoveryPending_ || !mainWindow_) return;
-    webViewRecoveryPending_ = PostMessageW(mainWindow_, kRecreateWebViewMessage, 0, 0) != FALSE;
+    webViewRecoveryPending_ = PostMessageW(mainWindow_, kRecreateWebViewMessage, static_cast<WPARAM>(webViewGeneration_), 0) != FALSE;
     logs_.Write("webview.recovery.queued",
         "posted=" + std::to_string(webViewRecoveryPending_ ? 1 : 0) +
         " generation=" + std::to_string(webViewGeneration_));
 }
 
+void Application::CancelHealthCheck() {
+    healthDeadline_.Cancel();
+    probeDeadline_.Cancel();
+    if (mainWindow_) {
+        KillTimer(mainWindow_, kContentHealthTimerId);
+        KillTimer(mainWindow_, kContentProbeTimerId);
+    }
+    contentProbePending_ = false;
+    ++contentProbeSerial_;
+}
+
+void Application::ScheduleHealthCheck() {
+    CancelHealthCheck();
+    if (!webView_ || !mainWindow_ || shuttingDown_ || webViewRecoveryPending_ ||
+        windowModes_.IsHidden() || IsIconic(mainWindow_)) return;
+    const auto delay = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
+    healthDeadline_.Arm(GetTickCount64(), delay);
+    if (!SetTimer(mainWindow_, kContentHealthTimerId, delay, nullptr)) {
+        healthDeadline_.Cancel();
+        logs_.Write("webview.health.timer_failed");
+    }
+}
+
 void Application::ProbeWebViewResponsiveness() {
-    if (shuttingDown_ || !webView_ || windowModes_.IsHidden() ||
+    if (shuttingDown_ || !webView_ || windowModes_.IsHidden() || IsIconic(mainWindow_) ||
         contentProbePending_ || webViewRecoveryPending_) return;
     const ULONGLONG now = GetTickCount64();
     if (lastContentRecoveryTick_ != 0 && now - lastContentRecoveryTick_ < 60000) {
@@ -1491,6 +2188,7 @@ void Application::ProbeWebViewResponsiveness() {
         contentProbePending_ = false;
         return;
     }
+    probeDeadline_.Arm(now, 2000);
     const HRESULT hr = webView_->ExecuteScript(L"0",
         Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
             [this, generation, serial](HRESULT result, PCWSTR) -> HRESULT {
@@ -1502,6 +2200,7 @@ void Application::ProbeWebViewResponsiveness() {
                         " serial=" + std::to_string(serial));
                     contentProbePending_ = false;
                     ++contentProbeSerial_;
+                    probeDeadline_.Cancel();
                     if (mainWindow_) KillTimer(mainWindow_, kContentProbeTimerId);
                 }
                 return S_OK;
@@ -1521,7 +2220,7 @@ void Application::RecreateWebView() {
     webViewRecoveryPending_ = false;
     hotkeys_.CancelActiveGesture();
     inputGuard_.SetWebTyping(false);
-    webTyping_ = false;
+    webTyping_.Reset();
     windowModes_.LeaveWebFullscreen();
     hotkeys_.SetImmersiveWebFullscreen(false);
     CloseWebView();
@@ -1535,26 +2234,38 @@ void Application::CloseWebView() {
     smokeNavigationComplete_ = false;
 #endif
     ++webViewGeneration_;
-    if (mainWindow_) {
-        KillTimer(mainWindow_, kContentWaitTimerId);
-        KillTimer(mainWindow_, kContentProbeTimerId);
-        KillTimer(mainWindow_, kContentHealthTimerId);
-    }
-    contentProbePending_ = false;
-    ++contentProbeSerial_;
+    ++fullscreenSerial_;
+    fullscreenMessagePending_ = false;
+    pendingVideoFit_.reset();
+    navigation_ = {};
+    SetVideoSnapshot();
+    pendingPageActions_.clear();
+    browserErrors_.clear();
+    CancelHealthCheck();
+    waitDeadline_.Cancel();
+    if (mainWindow_) KillTimer(mainWindow_, kContentWaitTimerId);
     waitingForTabContent_ = false;
-    waitingNavigationId_ = 0;
     contentWaitStartedAt_ = 0;
     webZoom_.Detach();
-    if (webViewController_) webViewController_->Close();
+#ifdef XC_VISUAL
+    visualHost_.Reset();
+#endif
+    if (webViewController_) {
+        webViewController_->remove_AcceleratorKeyPressed(acceleratorToken_);
+        acceleratorToken_ = {};
+        webViewController_->Close();
+    }
     webView_.reset();
     webViewController_.reset();
+    webViewVisible_.reset();
+    webViewBounds_.Reset();
     webViewEnvironment_.reset();
     webViewReady_ = false;
 }
 
 void Application::CreateNewTab(const std::wstring& url, const std::wstring& title, bool activate) {
     const std::wstring targetUrl = url.empty() ? state_.settings.homeUrl : url;
+    lastClosed_.replacement.clear();
     const std::wstring targetTitle = IsPlaceholderTabTitle(title)
         ? SuggestedTitleForUrl(targetUrl) : title;
     state_.tabs.push_back({targetTitle, targetUrl});
@@ -1568,6 +2279,7 @@ void Application::CloseTab(int index) {
     if (index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
     logs_.Write("tabs.close_requested", "index=" + std::to_string(index) +
         " count=" + std::to_string(state_.tabs.size()));
+    lastClosed_.Capture(state_.tabs, state_.currentTabIndex, index, -1, state_.settings.homeUrl);
     const bool closingCurrent = index == state_.currentTabIndex;
     if (state_.tabs.size() == 1) {
         state_.tabs[0] = {SuggestedTitleForUrl(state_.settings.homeUrl), state_.settings.homeUrl};
@@ -1584,13 +2296,14 @@ void Application::CloseTab(int index) {
     if (closingCurrent) {
         SwitchTab(state_.currentTabIndex);
     } else {
-        TabCtrl_SetCurSel(tabControl_, state_.currentTabIndex);
         SaveConfiguration();
     }
 }
 
 void Application::CloseOtherTabs(int index) {
     if (index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
+    if (state_.tabs.size() <= 1) return;
+    lastClosed_.Capture(state_.tabs, state_.currentTabIndex, -1, index, state_.settings.homeUrl);
     const bool wasCurrent = index == state_.currentTabIndex;
     TabData kept = state_.tabs[static_cast<size_t>(index)];
     state_.tabs.assign(1, std::move(kept));
@@ -1600,6 +2313,7 @@ void Application::CloseOtherTabs(int index) {
 }
 
 void Application::CloseAllTabs() {
+    lastClosed_.Capture(state_.tabs, state_.currentTabIndex, -1, -1, state_.settings.homeUrl);
     state_.tabs.assign(1, TabData{SuggestedTitleForUrl(state_.settings.homeUrl),
                                   state_.settings.homeUrl});
     state_.currentTabIndex = 0;
@@ -1607,14 +2321,27 @@ void Application::CloseAllTabs() {
     SwitchTab(0);
 }
 
+void Application::ReopenTabs() {
+    if (lastClosed_.entries.empty()) return;
+    const bool reopenActive = std::any_of(lastClosed_.entries.begin(), lastClosed_.entries.end(),
+        [this](const auto& entry) { return entry.position == lastClosed_.preferred; });
+    const int active = lastClosed_.Restore(state_.tabs, state_.currentTabIndex);
+    state_.currentTabIndex = active;
+    RebuildTabControl();
+    if (reopenActive) SwitchTab(active);
+    else SaveConfiguration();
+}
+
 void Application::SwitchTab(int index) {
     if (index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
     logs_.Write("tabs.switch", "index=" + std::to_string(index) +
         " count=" + std::to_string(state_.tabs.size()));
+    if (index != state_.currentTabIndex) ++tabRevision_;
     state_.currentTabIndex = index;
-    TabCtrl_SetCurSel(tabControl_, index);
+    SyncTabStrip();
     const TabData& tab = state_.tabs[static_cast<size_t>(index)];
-    SetWindowTextW(addressEdit_, tab.url.c_str());
+    SyncAddress(true);
+    RefreshWindowCaption();
     UpdateBookmarkStar();
     if (webViewReady_) {
         NavigateTo(tab.url, true);
@@ -1626,42 +2353,137 @@ void Application::UpdateCurrentTabTitle(const std::wstring& title) {
     if (state_.currentTabIndex < 0 || state_.currentTabIndex >= static_cast<int>(state_.tabs.size())) return;
     TabData& tab = state_.tabs[static_cast<size_t>(state_.currentTabIndex)];
     const std::wstring resolvedTitle = title.empty() ? SuggestedTitleForUrl(tab.url) : title;
-    tab.title = resolvedTitle;
     if (!tab.url.empty() && !IsPlaceholderTabTitle(resolvedTitle)) {
         knownPageTitles_[NormalizeComparableUrl(tab.url)] = resolvedTitle;
     }
+    if (tab.title == resolvedTitle) return;
+    tab.title = resolvedTitle;
     TCITEMW item{};
     item.mask = TCIF_TEXT;
     std::wstring display = FormatTabTitle(resolvedTitle);
     item.pszText = display.data();
-    TabCtrl_SetItem(tabControl_, state_.currentTabIndex, &item);
-    SetWindowTextW(mainWindow_, (resolvedTitle + L" - 小窗浏览器").c_str());
+    const int slot = state_.currentTabIndex - firstTab_;
+    if (slot >= 0 && slot < layout_.slots) TabCtrl_SetItem(tabControl_, slot, &item);
+    else tabItemsDirty_ = true;
+    RefreshWindowCaption();
+}
+
+void Application::RefreshWindowCaption() {
+    const auto title = CurrentTitle();
+    const auto prefix = configError_ ? L"【配置未保存】" : L"";
+    SetTextIfChanged(mainWindow_, prefix + (title.empty() ? std::wstring(L"小窗浏览器") : title + L" - 小窗浏览器"));
+    SetTextIfChanged(settingsWindow_, configError_ ? L"设置 · 配置未保存，请检查 config.ini 和目录写入权限" :
+                                                    L"设置 · 小窗浏览器");
 }
 
 void Application::UpdateCurrentTabUrl(const std::wstring& url) {
     if (url.empty() || state_.currentTabIndex < 0 ||
         state_.currentTabIndex >= static_cast<int>(state_.tabs.size())) return;
-    state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url = url;
-    SetWindowTextW(addressEdit_, url.c_str());
-    UpdateBookmarkStar();
+    if (!lastClosed_.replacement.empty()) {
+        if (NormalizeComparableUrl(lastClosed_.replacement) != NormalizeComparableUrl(url))
+            lastClosed_.replacement.clear();
+        else lastClosed_.replacement = url;
+    }
+    auto& current = state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url;
+    const bool changed = current != url;
+    if (changed) {
+        current = url;
+        if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
+    }
+    SyncAddress(false);
+    if (changed) UpdateBookmarkStar();
 }
 
 void Application::RebuildTabControl() {
-    if (!tabControl_) return;
-    TabCtrl_DeleteAllItems(tabControl_);
-    for (size_t index = 0; index < state_.tabs.size(); ++index) {
-        TCITEMW item{};
-        item.mask = TCIF_TEXT;
-        std::wstring text = FormatTabTitle(state_.tabs[index].title);
-        item.pszText = text.data();
-        TabCtrl_InsertItem(tabControl_, static_cast<int>(index), &item);
-    }
-    if (!state_.tabs.empty()) {
-        state_.currentTabIndex = std::clamp(state_.currentTabIndex, 0,
-            static_cast<int>(state_.tabs.size()) - 1);
-        TabCtrl_SetCurSel(tabControl_, state_.currentTabIndex);
-    }
+    ++tabRevision_;
+    if (!state_.tabs.empty())
+        state_.currentTabIndex = std::clamp(state_.currentTabIndex, 0, static_cast<int>(state_.tabs.size()) - 1);
+    tabItemsDirty_ = true;
     LayoutMainControls();
+}
+
+void Application::SyncTabStrip() {
+    if (!tabControl_ || !layout_.slots || state_.tabs.empty() || syncingTabs_) return;
+    const int count = static_cast<int>(state_.tabs.size());
+    const int slots = std::min(layout_.slots, count);
+    const int start = FirstVisibleTab(count, state_.currentTabIndex, slots, firstTab_);
+    const int selected = state_.currentTabIndex - start;
+    const int existing = TabCtrl_GetItemCount(tabControl_);
+    const bool refresh = tabItemsDirty_ || firstTab_ != start;
+    if (!refresh && existing == slots && TabCtrl_GetCurSel(tabControl_) == selected) return;
+    syncingTabs_ = true;
+    firstTab_ = start;
+    if (refresh || existing != slots) {
+        if (hints_ && hotTabSlot_ >= 0) SendMessageW(hints_, TTM_POP, 0, 0);
+        hotTabSlot_ = -1;
+        hotTabClose_ = false;
+        // Crossing a width threshold normally only changes the tail. Keep
+        // the common items, including selection, in the native tab control.
+        bool ok = true;
+        for (int i = existing - 1; i >= slots; --i)
+            if (!TabCtrl_DeleteItem(tabControl_, i)) ok = false;
+        for (int slot = refresh ? 0 : existing; slot < slots; ++slot) {
+            TCITEMW item{};
+            item.mask = TCIF_TEXT;
+            std::wstring text = FormatTabTitle(state_.tabs[static_cast<size_t>(start + slot)].title);
+            item.pszText = text.data();
+            if (slot < existing) {
+                if (!TabCtrl_SetItem(tabControl_, slot, &item)) ok = false;
+            } else if (TabCtrl_InsertItem(tabControl_, slot, &item) < 0) {
+                ok = false;
+                break;
+            }
+        }
+        tabItemsDirty_ = !ok;
+    }
+    if (TabCtrl_GetCurSel(tabControl_) != selected) TabCtrl_SetCurSel(tabControl_, selected);
+    syncingTabs_ = false;
+    InvalidateRect(tabControl_, nullptr, FALSE);
+}
+
+void Application::ShowTabList(HWND anchor, bool compact) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    if (compact) {
+        AppendMenuW(menu, MF_STRING, Settings, L"设置…");
+        AppendMenuW(menu, MF_STRING, Presets, L"场景预设…");
+        AppendMenuW(menu, MF_STRING, Bookmarks, L"书签…");
+        AppendMenuW(menu, MF_STRING, Star, WindowText(starButton_) == L"★" ? L"移除当前书签" : L"收藏当前网页");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCloseCurrentTabCommand, L"关闭当前标签页\tCtrl+W");
+        AppendMenuW(menu, MF_STRING | (state_.tabs.size() <= 1 ? MF_GRAYED : 0),
+                    kCloseOtherTabsCommand, L"关闭其他标签页");
+        AppendMenuW(menu, MF_STRING, kCloseAllTabsCommand, L"关闭全部标签页");
+        AppendMenuW(menu, MF_STRING | (lastClosed_.entries.empty() ? MF_GRAYED : 0),
+                    kReopenTabsCommand, L"撤销上次关闭\tCtrl+Shift+T");
+        AppendMenuW(menu, MF_STRING, kRepairWebViewCommand, L"重建网页视图");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    for (size_t i = 0; i < state_.tabs.size(); ++i) {
+        const auto& tab = state_.tabs[i];
+        const auto title = std::to_wstring(i + 1) + L"   " + MenuTitle(FormatTabTitle(tab.title));
+        const UINT flags = static_cast<int>(i) == state_.currentTabIndex ? MF_CHECKED : MF_UNCHECKED;
+        AppendMenuW(menu, MF_STRING | flags, kSwitchTabBase + static_cast<UINT>(i), title.c_str());
+    }
+    RECT button{};
+    GetWindowRect(anchor, &button);
+    const auto revision = tabRevision_;
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
+                                        button.right, button.bottom + Scale(2), 0, mainWindow_, nullptr);
+    DestroyMenu(menu);
+    if (!command || shuttingDown_ || revision != tabRevision_) return;
+    if (command >= kSwitchTabBase) {
+        const int index = static_cast<int>(command - kSwitchTabBase);
+        if (index != state_.currentTabIndex) SwitchTab(index);
+    } else if (command == kCloseCurrentTabCommand) CloseTab(state_.currentTabIndex);
+    else if (command == kCloseOtherTabsCommand) CloseOtherTabs(state_.currentTabIndex);
+    else if (command == kCloseAllTabsCommand) CloseAllTabs();
+    else if (command == kReopenTabsCommand) ReopenTabs();
+    else if (command == kRepairWebViewCommand) {
+        logs_.Write("webview.recovery.manual_requested");
+        RequestWebViewRecovery();
+    }
+    else PostMessageW(mainWindow_, WM_COMMAND, command, 0);
 }
 
 std::wstring Application::SuggestedTitleForUrl(const std::wstring& url) const {
@@ -1691,17 +2513,14 @@ void Application::HandleTabMouseDown(LPARAM lParam) {
     MapWindowPoints(mainWindow_, tabControl_, &point, 1);
     TCHITTESTINFO hit{};
     hit.pt = point;
-    const int index = TabCtrl_HitTest(tabControl_, &hit);
-    if (index < 0) return;
+    const int slot = TabCtrl_HitTest(tabControl_, &hit);
+    if (slot < 0) return;
+    const int index = firstTab_ + slot;
     RECT item{};
-    if (!TabCtrl_GetItemRect(tabControl_, index, &item)) return;
-    const int itemWidth = item.right - item.left;
-    const int itemHeight = item.bottom - item.top;
-    const int closeWidth = std::min(itemWidth,
-        std::max(Scale(16), std::min(std::max(Scale(24), itemHeight), itemWidth / 2)));
-    const bool showClose = index == state_.currentTabIndex || itemWidth >= Scale(64);
-    if (showClose && point.x >= item.right - closeWidth) {
-        PostMessageW(mainWindow_, kCloseTabMessage, static_cast<WPARAM>(index), 0);
+    if (!TabCtrl_GetItemRect(tabControl_, slot, &item)) return;
+    const auto parts = CalculateTabParts(item, dpi_, index == state_.currentTabIndex);
+    if (PtInRect(&parts.close, point)) {
+        PostMessageW(mainWindow_, kCloseTabMessage, static_cast<WPARAM>(index), static_cast<LPARAM>(tabRevision_));
     } else if (index != state_.currentTabIndex) {
         SwitchTab(index);
     }
@@ -1712,23 +2531,30 @@ void Application::ShowTabContextMenu(POINT screenPoint) {
     ScreenToClient(tabControl_, &clientPoint);
     TCHITTESTINFO hit{};
     hit.pt = clientPoint;
-    int index = TabCtrl_HitTest(tabControl_, &hit);
-    if (index < 0) index = state_.currentTabIndex;
+    const int slot = TabCtrl_HitTest(tabControl_, &hit);
+    const int index = slot < 0 ? state_.currentTabIndex : firstTab_ + slot;
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING, kCloseCurrentTabCommand, L"关闭当前标签页");
+    AppendMenuW(menu, MF_STRING, kCloseCurrentTabCommand,
+                index == state_.currentTabIndex ? L"关闭此标签页\tCtrl+W" : L"关闭此标签页");
     AppendMenuW(menu, MF_STRING | (state_.tabs.size() <= 1 ? MF_GRAYED : 0),
                 kCloseOtherTabsCommand, L"关闭其他标签页");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCloseAllTabsCommand, L"关闭全部标签页");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (lastClosed_.entries.empty() ? MF_GRAYED : 0),
+                kReopenTabsCommand, L"撤销上次关闭\tCtrl+Shift+T");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kRepairWebViewCommand, L"网页白屏 / 无法操作？重建网页视图");
+    const auto revision = tabRevision_;
     SetForegroundWindow(mainWindow_);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                         screenPoint.x, screenPoint.y, 0, mainWindow_, nullptr);
     DestroyMenu(menu);
+    if (shuttingDown_ || tabRevision_ != revision) return;
     if (command == kCloseCurrentTabCommand) CloseTab(index);
+    else if (command == kReopenTabsCommand) ReopenTabs();
     else if (command == kCloseOtherTabsCommand) CloseOtherTabs(index);
     else if (command == kCloseAllTabsCommand) CloseAllTabs();
     else if (command == kRepairWebViewCommand) {
@@ -1748,17 +2574,73 @@ std::wstring Application::CurrentTitle() const {
     return state_.tabs[static_cast<size_t>(state_.currentTabIndex)].title;
 }
 
+BrowserCommand Application::BrowserShortcut(UINT key) const {
+    if (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
+        (GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000) ||
+        composingAddress_ || !IsWindowVisible(addressEdit_) || GetForegroundWindow() != mainWindow_)
+        return BrowserCommand::None;
+    const UINT mods = MOD_CONTROL | ((GetKeyState(VK_SHIFT) & 0x8000) ? MOD_SHIFT : 0);
+    return LocalBrowserCommand(key, mods, state_.hotkeys);
+}
+
+void Application::RunBrowserCommand(BrowserCommand command) {
+    const int count = static_cast<int>(state_.tabs.size());
+    switch (command) {
+    case BrowserCommand::Address: FocusAddress(); break;
+    case BrowserCommand::NewTab:
+        CreateNewTab(state_.settings.homeUrl, L"新标签页", true);
+        FocusAddress();
+        break;
+    case BrowserCommand::CloseTab: CloseTab(state_.currentTabIndex); break;
+    case BrowserCommand::Reopen: ReopenTabs(); break;
+    case BrowserCommand::Next:
+    case BrowserCommand::Previous:
+        if (count > 1) SwitchTab((state_.currentTabIndex + (command == BrowserCommand::Next ? 1 : count - 1)) % count);
+        break;
+    default: break;
+    }
+}
+
+void Application::FocusAddress() {
+    if (!IsWindowVisible(addressEdit_) || windowModes_.IsImmersive() || composingAddress_) return;
+    SetFocus(addressEdit_);
+    SendMessageW(addressEdit_, EM_SETSEL, 0, -1);
+}
+
+void Application::SyncAddress(bool force) {
+    if (!addressEdit_ || (!force && (editingAddress_ || composingAddress_))) return;
+    editingAddress_ = false;
+    const std::wstring url = CurrentUrl();
+    if (WindowText(addressEdit_) == url) return;
+    syncingAddress_ = true;
+    SetWindowTextW(addressEdit_, url.c_str());
+    syncingAddress_ = false;
+}
+
+void Application::ReturnToPage() {
+    if (GetForegroundWindow() != mainWindow_ || windowModes_.IsHidden() || windowModes_.IsImmersive()) return;
+    if (!webViewController_ ||
+        FAILED(webViewController_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)))
+        SetFocus(mainWindow_);
+}
+
 void Application::NavigateAddressBar() {
-    NavigateTo(NormalizeInputUrl(WindowText(addressEdit_)));
-    SetFocus(mainWindow_);
+    if (composingAddress_) return;
+    const auto input = TrimWhitespace(WindowText(addressEdit_));
+    if (input.empty()) SyncAddress(true);
+    else if (!NavigateTo(input)) {
+        FocusAddress();
+        return;
+    }
+    ReturnToPage();
 }
 
 void Application::UpdateBookmarkStar() {
     const std::wstring target = NormalizeComparableUrl(CurrentUrl());
     const bool exists = std::any_of(state_.bookmarks.begin(), state_.bookmarks.end(),
         [&](const Bookmark& bookmark) { return NormalizeComparableUrl(bookmark.url) == target; });
-    SetWindowTextW(starButton_, exists ? L"★" : L"☆");
-    InvalidateRect(starButton_, nullptr, TRUE);
+    const wchar_t* text = exists ? L"★" : L"☆";
+    if (WindowText(starButton_) != text) SetWindowTextW(starButton_, text);
 }
 
 void Application::ToggleCurrentBookmark() {
@@ -1770,7 +2652,14 @@ void Application::ToggleCurrentBookmark() {
     if (iterator == state_.bookmarks.end()) {
         state_.bookmarks.push_back({CurrentTitle().empty() ? url : CurrentTitle(), url});
     } else {
+        const int removed = static_cast<int>(iterator - state_.bookmarks.begin());
         state_.bookmarks.erase(iterator);
+        const bool clear = selectedBookmark_ == removed;
+        selectedBookmark_ = SelectionAfterRemoval(selectedBookmark_, removed);
+        if (clear && bookmarkWindow_) {
+            SetTextIfChanged(bookmarkControls_.title, L"");
+            SetTextIfChanged(bookmarkControls_.url, L"");
+        }
     }
     UpdateBookmarkStar();
     RebuildBookmarkList();
@@ -1779,9 +2668,11 @@ void Application::ToggleCurrentBookmark() {
 
 void Application::ShowBookmarkMenu() {
     constexpr UINT kBookmarkCommandBase = 50000;
-    constexpr UINT kManageBookmarksCommand = 52000;
+    constexpr UINT kManageBookmarksCommand = kBookmarkCommandBase - 1;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    AppendMenuW(menu, MF_STRING, kManageBookmarksCommand, L"管理书签…");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (state_.bookmarks.empty()) {
         AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, L"暂无书签");
     } else {
@@ -1789,22 +2680,14 @@ void Application::ShowBookmarkMenu() {
         for (size_t index = 0; index < state_.bookmarks.size(); ++index) {
             std::wstring title = state_.bookmarks[index].title.empty()
                 ? state_.bookmarks[index].url : state_.bookmarks[index].title;
-            if (title.size() > 48) title = title.substr(0, 47) + L"…";
-            size_t marker = 0;
-            while ((marker = title.find(L'&', marker)) != std::wstring::npos) {
-                title.insert(marker, 1, L'&');
-                marker += 2;
-            }
+            title = MenuTitle(title);
             UINT flags = MF_STRING;
             if (NormalizeComparableUrl(state_.bookmarks[index].url) == current) flags |= MF_CHECKED;
             AppendMenuW(menu, flags, kBookmarkCommandBase + static_cast<UINT>(index), title.c_str());
         }
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kManageBookmarksCommand, L"管理书签…");
-
     RECT button{};
-    GetWindowRect(bookmarkButton_, &button);
+    GetWindowRect(layout_.compact ? moreButton_ : bookmarkButton_, &button);
     SetForegroundWindow(mainWindow_);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN |
         TPM_RIGHTBUTTON, button.left, button.bottom + Scale(2), 0, mainWindow_, nullptr);
@@ -1816,77 +2699,88 @@ void Application::ShowBookmarkMenu() {
     }
 }
 
-void Application::NavigateTo(const std::wstring& url, bool concealUntilContent) {
+bool Application::NavigateTo(const std::wstring& url, bool switchingTab, bool preserveDraft) {
     const std::wstring normalized = NormalizeInputUrl(url);
     if (!IsSupportedWebNavigationUrl(normalized)) {
-        logs_.Write("navigation.unsupported_scheme");
-        MessageBoxW(mainWindow_, L"仅支持 http、https、file 和 about:blank 地址。",
-                    L"无法打开地址", MB_OK | MB_ICONWARNING);
-        return;
+        logs_.Write("navigation.invalid_address");
+        QueueBrowserError(L"无法打开地址", L"请检查网址是否完整。支持 http、https、file 和 about:blank。");
+        return false;
     }
-    // Each user navigation owns its own independent 5s health check.
-    // Invalidate old probes so late ExecuteScript callbacks cannot cancel new ones.
-    if (mainWindow_) {
-        KillTimer(mainWindow_, kContentProbeTimerId);
-        KillTimer(mainWindow_, kContentHealthTimerId);
-    }
-    contentProbePending_ = false;
-    ++contentProbeSerial_;
-    UpdateCurrentTabUrl(normalized);
+    ++fullscreenSerial_;
+    CancelHealthCheck();
+    if (waitingForTabContent_) EndContentWait();
+    if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
     logs_.Write("navigation.requested",
         "generation=" + std::to_string(webViewGeneration_) +
         " tab=" + std::to_string(state_.currentTabIndex) +
         " check_seconds=" + std::to_string(state_.settings.blankPageCheckSeconds) +
         " ready=" + std::to_string(webViewReady_ ? 1 : 0));
-    if (webView_) {
-        if (concealUntilContent) {
+    // During bootstrap the model is authoritative. FinishInitialNavigation
+    // will open the latest tab after the bridge has been registered.
+    if (webView_ && webViewReady_) {
+        if (switchingTab) {
             if (windowModes_.IsWebFullscreen()) {
                 ExecuteScript(L"if(document.fullscreenElement) document.exitFullscreen();");
                 windowModes_.LeaveWebFullscreen();
+                hotkeys_.SetImmersiveWebFullscreen(false);
             }
             // Navigate replaces the pending navigation itself. Calling Stop first can
             // race its completion events against the new tab's navigation.
             BeginContentWait();
-            // Check this navigation once after the configurable delay, even
-            // when ContentLoading or NavigationCompleted fired normally.
-            const UINT delayMs = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
-            SetTimer(mainWindow_, kContentHealthTimerId, delayMs, nullptr);
         }
+        navigation_.Requested(NormalizeComparableUrl(normalized));
+        ScheduleHealthCheck();
         const HRESULT result = webView_->Navigate(normalized.c_str());
         if (FAILED(result)) {
+            navigation_.ClearPending();
+            CancelHealthCheck();
             logs_.Write("navigation.submit_failed",
                 "hr=" + std::to_string(static_cast<unsigned long>(result)));
             EndContentWait();
-            ShowError(L"导航失败", L"无法打开该地址。", result);
+            QueueBrowserError(L"导航失败", L"无法打开该地址。", result);
+            return false;
         }
     }
+    // Retain the previous tab URL and the editable draft if Navigate rejects
+    // the request synchronously. Esc can then restore the actual page.
+    if (!preserveDraft) editingAddress_ = false;
+    UpdateCurrentTabUrl(normalized);
+    return true;
 }
 
 void Application::BeginContentWait() {
     waitingForTabContent_ = true;
-    waitingNavigationId_ = 0;
     contentWaitStartedAt_ = GetTickCount64();
     // Never conceal the shared WebView while navigating. The user-configured
     // one-shot timeout only clears the loading indicator, not the page.
     const UINT delayMs = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
-    SetTimer(mainWindow_, kContentWaitTimerId, delayMs, nullptr);
-    InvalidateRect(mainWindow_, nullptr, TRUE);
+    if (SetTimer(mainWindow_, kContentWaitTimerId, delayMs, nullptr))
+        waitDeadline_.Arm(contentWaitStartedAt_, delayMs);
+    else EndContentWait();
+    RECT indicator{};
+    GetClientRect(mainWindow_, &indicator);
+    indicator.top = chromeHeight_ - Scale(2);
+    indicator.bottom = chromeHeight_;
+    InvalidateRect(mainWindow_, &indicator, FALSE);
 }
 
 void Application::EndContentWait() {
+    waitDeadline_.Cancel();
     if (mainWindow_) KillTimer(mainWindow_, kContentWaitTimerId);
     const bool wasWaiting = waitingForTabContent_;
     waitingForTabContent_ = false;
-    waitingNavigationId_ = 0;
     contentWaitStartedAt_ = 0;
-    if (webViewController_) {
-        const BOOL render = !windowModes_.IsHidden() || state_.settings.backgroundMediaHotkeys;
-        webViewController_->put_IsVisible(render);
-    }
+    SyncWebViewVisibility();
     if (wasWaiting) {
         logs_.Write("navigation.wait_ended",
             "generation=" + std::to_string(webViewGeneration_));
-        if (mainWindow_) InvalidateRect(mainWindow_, nullptr, FALSE);
+        if (mainWindow_) {
+            RECT indicator{};
+            GetClientRect(mainWindow_, &indicator);
+            indicator.top = chromeHeight_ - Scale(2);
+            indicator.bottom = chromeHeight_;
+            InvalidateRect(mainWindow_, &indicator, FALSE);
+        }
     }
 }
 
@@ -1895,28 +2789,33 @@ void Application::ToggleHidden() {
 }
 
 void Application::SetHidden(bool hidden) {
+    if (hidden == windowModes_.IsHidden()) return;
     hotkeys_.CancelActiveGesture();
-    if (hidden != windowModes_.IsHidden()) {
-        LogWindowState("window.visibility.before", "target_hidden=" + std::to_string(hidden ? 1 : 0));
-    }
+#ifdef XC_VISUAL
+    if (hidden) visualHost_.CancelInput();
+#endif
+    LogWindowState("window.visibility.before", "target_hidden=" + std::to_string(hidden ? 1 : 0));
     if (hidden && state_.settings.autoPauseOnHide) {
-        ExecuteScript(L"(()=>{const v=document.querySelector('video');if(v&&!v.paused)v.pause();})()");
+        ExecuteScript(MediaBridge::CommandScript(MediaCommand::Pause));
     }
-    if (webViewController_) {
-        const BOOL render = !hidden || state_.settings.backgroundMediaHotkeys;
-        webViewController_->put_IsVisible(render);
-    }
+    if (hidden) CancelHealthCheck();
+    else webViewBounds_.Reset();
     windowModes_.SetHidden(hidden);
+    if (hidden) SyncWebViewVisibility();
+    else {
+        minimized_ = IsIconic(mainWindow_) != FALSE;
+        ApplyPendingFullscreenFit();
+        ScheduleHealthCheck();
+    }
     state_.windowHidden = hidden;
     LogWindowState("window.visibility.changed", "hidden=" + std::to_string(hidden ? 1 : 0));
     if (!hidden) {
         ResizeWebView();
         if (webViewController_) {
-            webViewController_->put_IsVisible(TRUE);
+            SyncWebViewVisibility();
             webViewController_->NotifyParentWindowPositionChanged();
         }
-        RedrawWindow(mainWindow_, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+        RedrawWindow(mainWindow_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
     }
     RefreshHotkeys();
 }
@@ -1926,56 +2825,62 @@ void Application::ToggleImmersion() {
     const WindowMode priorMode = windowModes_.Mode();
     LogWindowState("window.mode.before", "action=immersion");
     const bool entering = !windowModes_.IsImmersive();
+    KillTimer(mainWindow_, kReturnFocusTimer);
+    focusDeadline_ = 0;
+#ifdef XC_VISUAL
+    visualHost_.CancelInput();
+#endif
     windowModes_.ToggleImmersion();
+    ApplyPendingFullscreenFit();
     LogWindowState("window.mode.changed",
         "action=immersion from=" + std::string(ModeLog(priorMode)));
     state_.immersionActive = windowModes_.IsImmersive();
     hotkeys_.SetImmersiveWebFullscreen(
         windowModes_.IsImmersive() && windowModes_.IsWebFullscreen());
     if (entering && windowModes_.IsImmersive()) {
+        focusDeadline_ = GetTickCount64() + 800;
         TransferFocusAwayFromApplication();
         // Entering immersion removes activation from the host. Re-evaluate the
         // input guard now so a formerly focused address bar cannot leave the
         // immersion/show hotkeys unregistered until the fallback timer fires.
         inputGuard_.Refresh();
     }
-    RefreshOpacityControls();
 }
 
 void Application::TransferFocusAwayFromApplication() {
-    if (!mainWindow_) return;
-    const DWORD currentProcessId = GetCurrentProcessId();
-    if (const HWND foreground = GetForegroundWindow()) {
-        DWORD foregroundProcessId = 0;
-        GetWindowThreadProcessId(foreground, &foregroundProcessId);
-        if (foregroundProcessId != currentProcessId) return;
+    if (!mainWindow_ || windowModes_.IsHidden() || !windowModes_.IsImmersive()) return;
+    const auto ownsForeground = [this] {
+        return GetForegroundWindow() == mainWindow_;
+    };
+    if (!ownsForeground()) return;
+    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}) {
+        if (GetAsyncKeyState(key) & 0x8000) {
+            SetTimer(mainWindow_, kReturnFocusTimer, 25, nullptr);
+            return;
+        }
+    }
+    focusDeadline_ = 0;
+    if (HWND target = inputGuard_.PreviousForeground()) {
+        if (ownsForeground() && SetForegroundWindow(target)) {
+            logs_.Write("focus.return", "source=previous");
+            return;
+        }
     }
     HWND candidate = GetWindow(mainWindow_, GW_HWNDNEXT);
-    while (candidate) {
-        DWORD processId = 0;
-        GetWindowThreadProcessId(candidate, &processId);
-        const LONG_PTR exStyle = GetWindowLongPtrW(candidate, GWL_EXSTYLE);
-        DWORD cloaked = 0;
-        const bool isCloaked = SUCCEEDED(DwmGetWindowAttribute(
-            candidate, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-        wchar_t className[64]{};
-        GetClassNameW(candidate, className, static_cast<int>(std::size(className)));
-        const bool shellSurface = _wcsicmp(className, L"Progman") == 0 ||
-            _wcsicmp(className, L"WorkerW") == 0 ||
-            _wcsicmp(className, L"Shell_TrayWnd") == 0;
-        if (processId != currentProcessId && IsWindowVisible(candidate) &&
-            IsWindowEnabled(candidate) && !IsIconic(candidate) &&
-            (exStyle & WS_EX_TOOLWINDOW) == 0 && !isCloaked && !shellSurface &&
-            GetWindow(candidate, GW_OWNER) == nullptr) {
-            if (SetForegroundWindow(candidate)) return;
+    for (int count = 0; candidate && count < 512; ++count) {
+        if (!ownsForeground()) return;
+        if (!GetWindow(candidate, GW_OWNER) && InputGuard::EligibleForeground(candidate) &&
+            ownsForeground() && SetForegroundWindow(candidate)) {
+            logs_.Write("focus.return", "source=fallback");
+            return;
         }
         candidate = GetWindow(candidate, GW_HWNDNEXT);
     }
-    SetFocus(nullptr);
+    if (ownsForeground()) SetFocus(nullptr);
 }
 
 void Application::MinimizeWindow() {
-    if (state_.settings.useSystemTray) SetHidden(true);
+    if (state_.settings.useSystemTray && trayIconAdded_) SetHidden(true);
     else ShowWindow(mainWindow_, SW_MINIMIZE);
 }
 
@@ -2027,11 +2932,11 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.4");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &trayData_);
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &trayData_)) trayData_.uVersion = 0;
     }
 }
 
@@ -2042,8 +2947,17 @@ void Application::RemoveTrayIcon() {
 }
 
 void Application::RefreshTrayMode() {
-    windowModes_.SetSystemTray(state_.settings.useSystemTray);
     if (state_.settings.useSystemTray) AddTrayIcon(); else RemoveTrayIcon();
+    // Keep the taskbar button until the notification area accepts the icon.
+    windowModes_.SetSystemTray(state_.settings.useSystemTray && trayIconAdded_);
+    if (state_.settings.useSystemTray && !trayIconAdded_ && trayRetries_ < 5) {
+        ++trayRetries_;
+        SetTimer(mainWindow_, kTrayRetryTimerId, 1000, nullptr);
+        logs_.Write("tray.retry", "attempt=" + std::to_string(trayRetries_));
+    } else {
+        KillTimer(mainWindow_, kTrayRetryTimerId);
+        if (trayIconAdded_ || !state_.settings.useSystemTray) trayRetries_ = 0;
+    }
 }
 
 void Application::ShowTrayMenu() {
@@ -2052,6 +2966,7 @@ void Application::ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, 1, L"打开小窗");
+    if (windowModes_.IsImmersive()) AppendMenuW(menu, MF_STRING, 4, L"退出沉浸模式");
     AppendMenuW(menu, MF_STRING, 2, L"设置");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, L"退出程序");
@@ -2062,24 +2977,28 @@ void Application::ShowTrayMenu() {
     if (command == 1) RestoreFromUserAction();
     else if (command == 2) { RestoreFromUserAction(); ShowSettingsWindow(); }
     else if (command == 3) SendMessageW(mainWindow_, WM_CLOSE, 0, 0);
+    else if (command == 4) { ToggleImmersion(); RestoreFromUserAction(); }
     PostMessageW(mainWindow_, WM_NULL, 0, 0);
 }
 
 void Application::RestoreFromUserAction() {
-    if (windowModes_.IsHidden()) SetHidden(false);
+    const bool wasHidden = windowModes_.IsHidden();
+    if (wasHidden) SetHidden(false);
+    if (windowModes_.IsImmersive()) {
+        if (!wasHidden) windowModes_.ReassertTopmost();
+        return;
+    }
     if (IsIconic(mainWindow_)) ShowWindow(mainWindow_, SW_RESTORE);
-    else ShowWindow(mainWindow_, SW_SHOW);
-    SetWindowPos(mainWindow_, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    BringWindowToTop(mainWindow_);
+    else if (!IsWindowVisible(mainWindow_)) ShowWindow(mainWindow_, SW_SHOW);
+    if (!wasHidden) windowModes_.ReassertTopmost();
     SetForegroundWindow(mainWindow_);
+    if (wasHidden) return; // SetHidden already synchronized and invalidated the view.
     if (webViewController_) {
         ResizeWebView();
-        webViewController_->put_IsVisible(TRUE);
+        SyncWebViewVisibility();
         webViewController_->NotifyParentWindowPositionChanged();
     }
-    RedrawWindow(mainWindow_, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    RedrawWindow(mainWindow_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
 }
 
 void Application::OpenLogFolder() {
@@ -2101,22 +3020,138 @@ void Application::OpenLogFolder() {
     }
 }
 
+namespace {
+constexpr DWORD kSupportStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+
+RECT SupportBounds(const RECT& anchor, UINT dpi) {
+    RECT frame{0, 0, MulDiv(SupportCodes::Width, dpi, 96), MulDiv(SupportCodes::Height, dpi, 96)};
+    AdjustWindowRectExForDpi(&frame, kSupportStyle, FALSE, WS_EX_TOOLWINDOW, dpi);
+    LONG width = frame.right - frame.left, height = frame.bottom - frame.top;
+    LONG x = anchor.left + (anchor.right - anchor.left - width) / 2;
+    LONG y = anchor.top + (anchor.bottom - anchor.top - height) / 2;
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const RECT& work = monitor.rcWork;
+        width = std::min(width, work.right - work.left);
+        height = std::min(height, work.bottom - work.top);
+        x = std::clamp(x, work.left, work.right - width);
+        y = std::clamp(y, work.top, work.bottom - height);
+    }
+    return {x, y, x + width, y + height};
+}
+} // namespace
+
+void Application::ShowSupportWindow() {
+    if (!settingsWindow_) return;
+    StopSettingsScroll();
+    if (!supportWindow_) {
+        RECT owner{};
+        GetWindowRect(settingsWindow_, &owner);
+        const RECT r = SupportBounds(owner, GetDpiForWindow(settingsWindow_));
+        supportWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kSupportWindowClass, L"赞赏小窗浏览器",
+            kSupportStyle, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            settingsWindow_, nullptr, instance_, this);
+        if (!supportWindow_) {
+            MessageBoxW(settingsWindow_, L"无法打开赞赏窗口，请从 GitHub 主页查看。", L"小窗浏览器",
+                        MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        theme_.ApplyWindowTheme(supportWindow_);
+    }
+    ShowWindow(supportWindow_, SW_SHOWNORMAL);
+    SetForegroundWindow(supportWindow_);
+}
+
+LRESULT CALLBACK Application::SupportWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        app = static_cast<Application*>(reinterpret_cast<const CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    }
+    if (!app) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window, &ps);
+        RECT r{};
+        GetClientRect(window, &r);
+        const auto font = app->FontForDpi(GetDpiForWindow(window), true);
+        app->theme_.PaintBuffered(dc, r.right, r.bottom, [&](HDC target) {
+            app->supportCodes_.Draw(app->instance_, app->theme_, target, r.right, r.bottom, font);
+        });
+        EndPaint(window, &ps);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const RECT r = SupportBounds(*reinterpret_cast<const RECT*>(lParam), HIWORD(wParam));
+        SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) { DestroyWindow(window); return 0; }
+        break;
+    case WM_NCDESTROY:
+        app->supportWindow_ = nullptr;
+        app->supportCodes_ = {};
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 void Application::ShowSettingsWindow() {
     if (windowModes_.IsHidden()) SetHidden(false);
     if (!settingsWindow_) {
-        settingsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kSettingsWindowClass,
-            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
+        // Buffer the native settings tree only, never the WebView host.
+        settingsWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, kSettingsWindowClass,
+            L"设置 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL |
+            WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(720), Scale(700), mainWindow_, nullptr, instance_, this);
         if (!settingsWindow_) return;
         CenterOwnedWindow(settingsWindow_, Scale(720), Scale(700));
     }
-    RefreshSettingsControls();
+    RefreshWindowCaption();
+    if (!IsWindowVisible(settingsWindow_)) RefreshSettingsControls();
+    LogFeedback(nullptr);
     ShowWindow(settingsWindow_, SW_SHOWNORMAL);
     BringWindowToTop(settingsWindow_);
     SetForegroundWindow(settingsWindow_);
 }
 
-void Application::CreateSettingsControls(HWND window) {
+bool Application::CreateSettingsControls(HWND owner) {
+    settingsWindow_ = owner;
+    settingsView_ = {};
+    settingsAnchor_ = {};
+    settingsLayout_ = {};
+    settingsWheel_ = {};
+    settingsItems_.clear();
+    selectedSection_ = 0;
+    ReadWheelOptions();
+    settingsBaseDpi_ = settingsLayoutDpi_ = dpi_;
+    const wchar_t* links[] = {L"常规", L"沉浸", L"快捷键", L"性能与外观", L"日志"};
+    for (int i = 0; i < static_cast<int>(settingsLinks_.size()); ++i)
+        settingsLinks_[i] = CreateThemedButton(owner, links[i], SettingsJumpBase + i);
+    settingsPanel_ = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_OWNERDRAW | SS_NOTIFY,
+        0, 0, 0, 0, owner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(SettingsJumpPanel)), instance_, nullptr);
+
+    // Keep the navigation strip outside the clipped viewport. The two
+    // WS_EX_CONTROLPARENT levels remain transparent to dialog tab traversal.
+    auto surface = [&](HWND parent, int id) {
+        return CreateWindowExW(WS_EX_CONTROLPARENT, kSettingsSurfaceClass, L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, this);
+    };
+    settingsClip_ = surface(owner, SettingsClip);
+    if (!settingsClip_) return false;
+    settingsSheet_ = surface(settingsClip_, SettingsSheet);
+    if (!settingsSheet_) return false;
+    const HWND window = settingsSheet_;
+    int section = 0;
     const int left = Scale(24);
     const int labelWidth = Scale(150);
     const int fieldX = left + labelWidth;
@@ -2124,6 +3159,7 @@ void Application::CreateSettingsControls(HWND window) {
     const int row = Scale(38);
     int y = Scale(18);
     auto heading = [&](const wchar_t* text) {
+        settingsSections_[section++] = y - Scale(12);
         HWND label = CreateLabel(window, text);
         MoveWindow(label, left, y, Scale(640), Scale(28), FALSE);
         SetControlFont(label, titleFont_);
@@ -2148,6 +3184,8 @@ void Application::CreateSettingsControls(HWND window) {
             fieldX, atY, width, Scale(28), window,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
         SetControlFont(control);
+        if (id != SettingsHome) SendMessageW(control, EM_SETLIMITTEXT, 10, 0);
+        SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Scale(5), Scale(4)));
         return control;
     };
     const auto combo = [&](int id, int atY, int width) {
@@ -2171,24 +3209,22 @@ void Application::CreateSettingsControls(HWND window) {
     y += Scale(30);
     label(L"网页缩放（%）", y);
     settingsControls_.zoomPercent = edit(SettingsZoomPercent, y, Scale(90));
-    SendMessageW(settingsControls_.zoomPercent, EM_SETLIMITTEXT, 3, 0);
-    HWND zoomNote = CreateLabel(window, L"25–500%，默认 100%；启用后保持该比例");
+    HWND zoomNote = CreateLabel(window, L"25–500%，默认 100%");
     MoveWindow(zoomNote, fieldX + Scale(102), y + Scale(4), Scale(390), Scale(26), FALSE);
     y += row;
-    HWND zoomRefreshNote = CreateLabel(window, L"取消固定后，刷新网页恢复手动缩放；不会自动刷新以免打断播放。");
+    HWND zoomRefreshNote = CreateLabel(window, L"取消固定后，手动刷新网页即可恢复自由缩放。播放不会中断。");
     MoveWindow(zoomRefreshNote, left, y, Scale(650), Scale(28), FALSE);
     y += Scale(32);
     // This adjusts when a *one-shot* white-screen health check starts.
     // The check never blindly refreshes a slowly loading page.
     label(L"白屏检测等待", y);
     settingsControls_.blankPageCheck = edit(SettingsBlankPageCheck, y, Scale(90));
-    SendMessageW(settingsControls_.blankPageCheck, EM_SETLIMITTEXT, 2, 0);
     HWND blankCheckUnit = CreateLabel(window, L"秒");
     MoveWindow(blankCheckUnit, fieldX + Scale(102), y + Scale(4),
                Scale(42), Scale(24), FALSE);
     y += row;
     HWND blankCheckNote = CreateLabel(window,
-        L"3–30秒，默认5秒。仅检测网页响应，异常时尝试恢复，不会定时刷新。");
+        L"3–30 秒，默认 5 秒。只在网页响应异常时尝试恢复。");
     MoveWindow(blankCheckNote, left, y, Scale(650), Scale(28), FALSE);
     y += Scale(34);
     settingsControls_.autoFitFullscreen = checkbox(
@@ -2206,12 +3242,13 @@ void Application::CreateSettingsControls(HWND window) {
     heading(L"沉浸");
     label(L"挖孔半径（像素）", y);
     settingsControls_.radius = edit(SettingsRadius, y, Scale(130));
+    HWND radiusNote = CreateLabel(window, L"0–4000 像素，设为 0 关闭圆孔");
+    MoveWindow(radiusNote, fieldX + Scale(140), y + Scale(4), Scale(340), Scale(24), FALSE);
     y += row;
     // Keep the input aligned with other settings. The localized label must
     // fit the common label column; show its unit next to the value instead.
     label(L"挖孔刷新间隔", y);
     settingsControls_.holeRefresh = edit(SettingsHoleRefresh, y, Scale(130));
-    SendMessageW(settingsControls_.holeRefresh, EM_SETLIMITTEXT, 3, 0);
     HWND refreshUnit = CreateLabel(window, L"ms");
     MoveWindow(refreshUnit, fieldX + Scale(140), y + Scale(5),
                Scale(50), Scale(24), FALSE);
@@ -2219,18 +3256,27 @@ void Application::CreateSettingsControls(HWND window) {
     // A full-width, dedicated row prevents localization/DPI wrapping from
     // overlapping the next setting (the old inline 380px label was too narrow).
     HWND refreshNote = CreateLabel(window,
-        L"10–100ms，默认16ms。数值越小，跟随越快，资源开销可能增加。");
+        L"10–100 毫秒，默认 15 毫秒。间隔越短，挖孔跟随越快，开销越高。");
     MoveWindow(refreshNote, left, y, Scale(650), Scale(28), FALSE);
     y += Scale(34);
     label(L"吸附距离", y);
     settingsControls_.snap = edit(SettingsSnap, y, Scale(130));
+    HWND snapNote = CreateLabel(window, L"0–200 像素，拖动时按 Ctrl 暂停吸附");
+    MoveWindow(snapNote, fieldX + Scale(140), y + Scale(4), Scale(350), Scale(24), FALSE);
     y += row;
     label(L"沉浸模式", y);
     settingsControls_.style = combo(SettingsStyle, y, Scale(230));
     SendMessageW(settingsControls_.style, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"鼠标圆形挖孔"));
-    SendMessageW(settingsControls_.style, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"整体透明（移入隐藏）"));
+    SendMessageW(settingsControls_.style, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"整体透明（移入淡化）"));
+    settingsControls_.hoverLabel = CreateLabel(window, L"移入不透明度");
+    MoveWindow(settingsControls_.hoverLabel, fieldX + Scale(240), y + Scale(4), Scale(106), Scale(24), FALSE);
+    settingsControls_.hoverEdit = edit(SettingsHoverOpacity, y, Scale(72));
+    MoveWindow(settingsControls_.hoverEdit, fieldX + Scale(350), y, Scale(72), Scale(28), FALSE);
+    settingsControls_.hoverPercent = CreateLabel(window, L"%");
+    MoveWindow(settingsControls_.hoverPercent, fieldX + Scale(428), y + Scale(4), Scale(30), Scale(24), FALSE);
     y += row;
-    settingsControls_.opacityLabel = label(L"整体透明模式不透明度", y);
+    fadeGap_ = {y, y, false};
+    settingsControls_.opacityLabel = label(L"平时不透明度", y);
     settingsControls_.opacitySlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS,
         fieldX, y, Scale(330), Scale(32), window,
@@ -2242,12 +3288,16 @@ void Application::CreateSettingsControls(HWND window) {
     settingsControls_.opacityPercent = CreateLabel(window, L"%");
     MoveWindow(settingsControls_.opacityPercent, fieldX + Scale(428), y + Scale(4), Scale(30), Scale(24), FALSE);
     y += row;
+    settingsControls_.fadeNote = CreateLabel(window, L"移入设为 0% 可完全隐藏。移入后不会比平时更亮。");
+    MoveWindow(settingsControls_.fadeNote, left, y - Scale(2), Scale(650), Scale(26), FALSE);
+    y += Scale(30);
+    fadeGap_.bottom = y;
     settingsControls_.typing = checkbox(L"输入文字时暂停全部全局热键", SettingsTyping, y);
     y += Scale(30);
     settingsControls_.backgroundMedia = checkbox(L"窗口隐藏时仍允许全部媒体热键", SettingsBackgroundMedia, y);
     y += Scale(44);
 
-    heading(L"快捷键（点击后按下新按键，可组合 Ctrl / Alt / Shift）");
+    heading(L"快捷键　点击后按下新组合，Esc 取消");
     const auto defaults = DefaultHotkeys();
     for (size_t index = 0; index < kHotkeyCount; ++index) {
         label(defaults[index].displayName.c_str(), y);
@@ -2275,7 +3325,9 @@ void Application::CreateSettingsControls(HWND window) {
     label(L"网页渲染模式", y);
     settingsControls_.renderMode = combo(SettingsRenderMode, y, Scale(260));
     SendMessageW(settingsControls_.renderMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自动 GPU（推荐）"));
-    SendMessageW(settingsControls_.renderMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"软件兼容模式（需重启）"));
+    SendMessageW(settingsControls_.renderMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"软件兼容模式"));
+    auto restartNote = CreateLabel(window, L"重启小窗后生效");
+    MoveWindow(restartNote, fieldX + Scale(272), y + Scale(5), Scale(212), Scale(24), FALSE);
     y += row;
     label(L"界面主题", y);
     settingsControls_.theme = combo(SettingsTheme, y, Scale(220));
@@ -2283,7 +3335,7 @@ void Application::CreateSettingsControls(HWND window) {
     SendMessageW(settingsControls_.theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"浅色"));
     SendMessageW(settingsControls_.theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"深色"));
     y += Scale(40);
-    heading(L"日志");
+    heading(L"日志与支持");
     settingsControls_.logAutoClean = checkbox(
         L"自动清理旧日志", SettingsLogAutoClean, y);
     y += row;
@@ -2295,28 +3347,38 @@ void Application::CreateSettingsControls(HWND window) {
                      reinterpret_cast<LPARAM>(text.c_str()));
     }
     y += row;
-    HWND logNote = CreateLabel(window,
-        L"日志与 config.ini 同级的 logs 文件夹；不记录网址、搜索词或 Cookie。");
-    MoveWindow(logNote, left, y, Scale(650), Scale(28), FALSE);
+    const HWND logNote = CreateLabel(window, L"日志仅保存在本机，不记录网址、网页标题或输入内容。");
+    MoveWindow(logNote, left, y, Scale(642), Scale(26), FALSE);
     y += Scale(34);
-    settingsControls_.diagnostics = CreateThemedButton(window, L"打开日志文件夹", SettingsDiagnostics);
-    MoveWindow(settingsControls_.diagnostics, fieldX, y, Scale(190), Scale(32), FALSE);
-    settingsControls_.about = CreateThemedButton(window, L"关于 v1.4", SettingsAbout);
-    MoveWindow(settingsControls_.about, fieldX + Scale(202), y, Scale(130), Scale(32), FALSE);
-    settingsControls_.repository = CreateThemedButton(window, L"GitHub 项目主页", SettingsRepository);
-    MoveWindow(settingsControls_.repository, fieldX + Scale(344), y, Scale(160), Scale(32), FALSE);
-    HWND restartNote = CreateLabel(window, L"渲染模式变更将在下次启动时生效。独占全屏游戏可能绕过 DWM，普通窗口无法覆盖。");
-    MoveWindow(restartNote, left, y + Scale(44), Scale(650), Scale(48), FALSE);
-    y += Scale(102);
+    const auto action = [&](const wchar_t* text, int id, int x, int width) {
+        const HWND button = CreateThemedButton(window, text, id);
+        MoveWindow(button, left + Scale(x), y, Scale(width), Scale(34), FALSE);
+        return button;
+    };
+    settingsControls_.diagnostics = action(kLogMenuLabel, SettingsDiagnostics, 0, 172);
+    action(L"关于 v1.5", SettingsAbout, 182, 140);
+    action(L"GitHub 主页", SettingsRepository, 332, 172);
+    action(L"赞赏", SettingsSupport, 514, 128);
+    y += Scale(58);
 
-    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
-    info.nMin = 0;
-    info.nMax = y;
-    RECT client{};
-    GetClientRect(window, &client);
-    info.nPage = static_cast<UINT>(std::max(1L, client.bottom));
-    info.nPos = 0;
-    SetScrollInfo(window, SB_VERT, &info, TRUE);
+    // Store the full sheet geometry once, before folding or scaling any row.
+    settingsBaseHeight_ = y;
+    const auto& c = settingsControls_;
+    const std::array fadeOnly{c.hoverLabel, c.hoverEdit, c.hoverPercent, c.opacityLabel,
+                              c.opacitySlider, c.opacityEdit, c.opacityPercent, c.fadeNote};
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        RECT r{};
+        GetWindowRect(child, &r);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&r), 2);
+        wchar_t type[32]{};
+        GetClassNameW(child, type, static_cast<int>(std::size(type)));
+        const bool comboBox = _wcsicmp(type, WC_COMBOBOXW) == 0;
+        const bool title = reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) == titleFont_;
+        const bool fade = std::find(fadeOnly.begin(), fadeOnly.end(), child) != fadeOnly.end();
+        settingsItems_.push_back({child, r, title, comboBox, fade, r});
+    }
+    LayoutSettings(0, true);
+    return true;
 }
 
 void Application::ReadSettingsControls() {
@@ -2339,11 +3401,14 @@ void Application::ReadSettingsControls() {
     state_.settings.disableHotkeysOnTyping = IsChecked(settingsControls_.typing);
     state_.settings.useSystemTray = IsChecked(settingsControls_.tray);
     state_.settings.backgroundMediaHotkeys = IsChecked(settingsControls_.backgroundMedia);
-    state_.settings.homeUrl = NormalizeInputUrl(WindowText(settingsControls_.home));
+    const auto home = NormalizeInputUrl(WindowText(settingsControls_.home));
+    state_.settings.homeUrl = IsSupportedWebNavigationUrl(home) ? home : old.homeUrl;
     state_.settings.immersionStyle = static_cast<ImmersionStyle>(ComboValue(settingsControls_.style));
     const int opacity = std::clamp(ParseInteger(settingsControls_.opacityEdit,
         static_cast<int>(SendMessageW(settingsControls_.opacitySlider, TBM_GETPOS, 0, 0))), 0, 100);
     state_.settings.autoHideOpacityPercent = opacity;
+    state_.settings.hoverOpacityPercent = std::clamp(ParseInteger(
+        settingsControls_.hoverEdit, old.hoverOpacityPercent), 0, 100);
     state_.settings.holdPlaybackRate = ComboValue(settingsControls_.holdRate, old.holdPlaybackRate - 2) + 2;
     state_.settings.renderMode = static_cast<RenderMode>(ComboValue(settingsControls_.renderMode));
     state_.settings.themeMode = static_cast<ThemeMode>(ComboValue(settingsControls_.theme));
@@ -2351,16 +3416,9 @@ void Application::ReadSettingsControls() {
     const int logIndex = ComboValue(settingsControls_.logRetention);
     state_.settings.logRetentionDays = logIndex == 0 ? 3 : logIndex == 2 ? 30 : 7;
     state_.settings.Clamp();
-    SetWindowTextW(settingsControls_.holeRefresh,
-                   std::to_wstring(state_.settings.holeRefreshMs).c_str());
-    SetWindowTextW(settingsControls_.blankPageCheck,
-                   std::to_wstring(state_.settings.blankPageCheckSeconds).c_str());
-    EnableWindow(settingsControls_.zoomPercent, state_.settings.fixedWebZoomEnabled ? TRUE : FALSE);
-    SetWindowTextW(settingsControls_.zoomPercent,
-        std::to_wstring(state_.settings.fixedWebZoomPercent).c_str());
-    EnableWindow(settingsControls_.lockFullscreenAspect,
-                 state_.settings.autoFitVideoFullscreen ? TRUE : FALSE);
-
+    UpdateSettingsFields();
+    if (old == state_.settings) return;
+    if (old.renderMode != state_.settings.renderMode) LogRuntimeState();
     if (old.themeMode != state_.settings.themeMode) {
         theme_.SetMode(state_.settings.themeMode);
         ApplyThemeToAllWindows();
@@ -2368,6 +3426,7 @@ void Application::ReadSettingsControls() {
     if (old.useSystemTray != state_.settings.useSystemTray) RefreshTrayMode();
     if (old.immersionStyle != state_.settings.immersionStyle ||
         old.holeOpacityPercent != state_.settings.holeOpacityPercent ||
+        old.hoverOpacityPercent != state_.settings.hoverOpacityPercent ||
         old.autoHideOpacityPercent != state_.settings.autoHideOpacityPercent ||
         old.holeRadius != state_.settings.holeRadius ||
         old.holeRefreshMs != state_.settings.holeRefreshMs) {
@@ -2375,12 +3434,13 @@ void Application::ReadSettingsControls() {
     }
     if (old.disableHotkeysOnTyping != state_.settings.disableHotkeysOnTyping ||
         old.backgroundMediaHotkeys != state_.settings.backgroundMediaHotkeys) {
+        SyncWebViewVisibility();
         inputGuard_.SetEnabled(state_.settings.disableHotkeysOnTyping);
         RefreshHotkeys();
     }
-    if (!old.autoFitVideoFullscreen && state_.settings.autoFitVideoFullscreen &&
-        windowModes_.IsWebFullscreen()) {
-        HandleWebFullscreenChanged();
+    if (old.autoFitVideoFullscreen != state_.settings.autoFitVideoFullscreen) {
+        if (!state_.settings.autoFitVideoFullscreen) windowModes_.CancelVideoFit();
+        QueueFullscreenUpdate();
     }
     if (old.autoCleanLogs != state_.settings.autoCleanLogs ||
         old.logRetentionDays != state_.settings.logRetentionDays) {
@@ -2389,7 +3449,8 @@ void Application::ReadSettingsControls() {
             " days=" + std::to_string(state_.settings.logRetentionDays));
         logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
     }
-    EnableWindow(settingsControls_.logRetention, state_.settings.autoCleanLogs ? TRUE : FALSE);
+    KillTimer(settingsWindow_, kSettingsSaveTimerId);
+    settingsSavePending_ = false;
     SaveConfiguration();
     // WebView COM calls may pump new UI messages. Finish native controls and
     // persistence first so a subsequent edit cannot be overwritten by this one.
@@ -2403,21 +3464,11 @@ void Application::ReadSettingsControls() {
 void Application::RefreshSettingsControls() {
     if (!settingsWindow_) return;
     updatingSettingsControls_ = true;
-    SetWindowTextW(settingsControls_.radius, std::to_wstring(state_.settings.holeRadius).c_str());
-    SetWindowTextW(settingsControls_.holeRefresh,
-                   std::to_wstring(state_.settings.holeRefreshMs).c_str());
-    SetWindowTextW(settingsControls_.blankPageCheck,
-                   std::to_wstring(state_.settings.blankPageCheckSeconds).c_str());
-    SetWindowTextW(settingsControls_.snap, std::to_wstring(state_.settings.snapThreshold).c_str());
-    SetWindowTextW(settingsControls_.home, state_.settings.homeUrl.c_str());
+    UpdateSettingsFields();
     SetCheck(settingsControls_.autoPause, state_.settings.autoPauseOnHide);
     SetCheck(settingsControls_.fixedZoom, state_.settings.fixedWebZoomEnabled);
-    SetWindowTextW(settingsControls_.zoomPercent, std::to_wstring(state_.settings.fixedWebZoomPercent).c_str());
-    EnableWindow(settingsControls_.zoomPercent, state_.settings.fixedWebZoomEnabled ? TRUE : FALSE);
     SetCheck(settingsControls_.autoFitFullscreen, state_.settings.autoFitVideoFullscreen);
     SetCheck(settingsControls_.lockFullscreenAspect, state_.settings.lockVideoFullscreenAspect);
-    EnableWindow(settingsControls_.lockFullscreenAspect,
-                 state_.settings.autoFitVideoFullscreen ? TRUE : FALSE);
     SetCheck(settingsControls_.maximizedTopDrag, state_.settings.maximizedTopDragEnabled);
     SetCheck(settingsControls_.typing, state_.settings.disableHotkeysOnTyping);
     SetCheck(settingsControls_.tray, state_.settings.useSystemTray);
@@ -2430,29 +3481,52 @@ void Application::RefreshSettingsControls() {
     SelectComboValue(settingsControls_.logRetention,
         state_.settings.logRetentionDays == 3 ? 0 :
         state_.settings.logRetentionDays == 30 ? 2 : 1);
-    EnableWindow(settingsControls_.logRetention, state_.settings.autoCleanLogs ? TRUE : FALSE);
     for (size_t index = 0; index < kHotkeyCount; ++index) {
         SetWindowTextW(settingsControls_.hotkeys[index], HotkeyDisplayText(state_.hotkeys[index]).c_str());
         SetCheck(settingsControls_.hotkeyEnabled[index], state_.hotkeys[index].enabled);
     }
     updatingSettingsControls_ = false;
+}
+
+void Application::UpdateSettingsFields() {
+    const auto& values = state_.settings;
+    auto& controls = settingsControls_;
+    SetTextIfChanged(controls.radius, std::to_wstring(values.holeRadius));
+    SetTextIfChanged(controls.holeRefresh, std::to_wstring(values.holeRefreshMs));
+    SetTextIfChanged(controls.blankPageCheck, std::to_wstring(values.blankPageCheckSeconds));
+    SetTextIfChanged(controls.snap, std::to_wstring(values.snapThreshold));
+    SetTextIfChanged(controls.home, values.homeUrl);
+    SetTextIfChanged(controls.zoomPercent, std::to_wstring(values.fixedWebZoomPercent));
+    EnableWindow(controls.zoomPercent, values.fixedWebZoomEnabled);
+    EnableWindow(controls.lockFullscreenAspect, values.autoFitVideoFullscreen);
+    EnableWindow(controls.logRetention, values.autoCleanLogs);
     RefreshOpacityControls();
 }
 
 void Application::RefreshOpacityControls() {
-    if (!settingsWindow_ || !settingsControls_.opacitySlider || updatingSettingsControls_) return;
+    if (!settingsWindow_ || !settingsControls_.opacitySlider) return;
+    const bool prior = updatingSettingsControls_;
     updatingSettingsControls_ = true;
-    const bool visible = state_.settings.immersionStyle == ImmersionStyle::AutoHide;
-    EnableWindow(settingsControls_.holeRefresh, visible ? FALSE : TRUE);
+    const bool fade = state_.settings.immersionStyle == ImmersionStyle::AutoHide;
+    const bool changed = fadeGap_.folded != !fade;
+    fadeGap_.folded = !fade;
+    auto& controls = settingsControls_;
+    EnableWindow(controls.radius, !fade);
+    EnableWindow(controls.holeRefresh, !fade);
     const int value = state_.settings.autoHideOpacityPercent;
-    SendMessageW(settingsControls_.opacitySlider, TBM_SETPOS, TRUE, value);
-    SetWindowTextW(settingsControls_.opacityEdit, std::to_wstring(value).c_str());
-    const HWND opacityControls[] = {settingsControls_.opacityLabel, settingsControls_.opacitySlider,
-                                    settingsControls_.opacityEdit, settingsControls_.opacityPercent};
-    for (HWND control : opacityControls) {
-        if (control) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+    if (SendMessageW(controls.opacitySlider, TBM_GETPOS, 0, 0) != value)
+        SendMessageW(controls.opacitySlider, TBM_SETPOS, TRUE, value);
+    SetTextIfChanged(controls.opacityEdit, std::to_wstring(value));
+    SetTextIfChanged(controls.hoverEdit, std::to_wstring(state_.settings.hoverOpacityPercent));
+    if (changed) {
+        StopSettingsScroll();
+        int pos = settingsView_.scroll;
+        const int start = MulDiv(fadeGap_.top, settingsLayoutDpi_, settingsBaseDpi_);
+        const int height = MulDiv(fadeGap_.bottom - fadeGap_.top, settingsLayoutDpi_, settingsBaseDpi_);
+        if (pos > start) pos = fade ? pos + height : std::max(start, pos - height);
+        LayoutSettings(pos, true);
     }
-    updatingSettingsControls_ = false;
+    updatingSettingsControls_ = prior;
 }
 
 void Application::BeginHotkeyCapture(HotkeyAction action) {
@@ -2483,6 +3557,7 @@ bool Application::HandleHotkeyCaptureKey(UINT virtualKey) {
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) modifiers |= MOD_CONTROL;
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) modifiers |= MOD_SHIFT;
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) modifiers |= MOD_ALT;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) modifiers |= MOD_WIN;
     ApplyCapturedHotkey(virtualKey, modifiers);
     return true;
 }
@@ -2535,14 +3610,42 @@ LRESULT CALLBACK Application::SettingsWindowProc(HWND window, UINT message, WPAR
 }
 
 LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
+        inputGuard_.Refresh();
+        PostMessageW(mainWindow_, kMessageInputFocusChanged, 0, 0);
+    }
     switch (message) {
     case WM_CREATE:
-        CreateSettingsControls(window);
+        if (!CreateSettingsControls(window)) return -1;
         theme_.ApplyWindowTheme(window);
         ApplyThemeToWindowTree(window, theme_.IsDark());
         return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        if (id == IDCANCEL) {
+            if (captureAction_) CancelHotkeyCapture();
+            else SendMessageW(window, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (id == IDOK) {
+            ReadSettingsControls();
+            return 0;
+        }
+        if (id >= SettingsJumpBase && id < SettingsJumpBase + static_cast<int>(settingsLinks_.size())) {
+            if (HIWORD(wParam) == BN_CLICKED) SelectSettingsSection(id - SettingsJumpBase);
+            return 0;
+        }
+        if (HIWORD(wParam) == CBN_DROPDOWN && (id == SettingsStyle || id == SettingsHoldRate ||
+            id == SettingsRenderMode || id == SettingsTheme || id == SettingsLogRetention)) {
+            StopSettingsScroll();
+            settingsDropDown_ = reinterpret_cast<HWND>(lParam);
+            return 0;
+        }
+        if (HIWORD(wParam) == CBN_CLOSEUP && settingsDropDown_ == reinterpret_cast<HWND>(lParam)) {
+            settingsDropDown_ = nullptr;
+            return 0;
+        }
+        if (id == SettingsJumpPanel || updatingSettingsControls_) return 0;
         if (id >= SettingsHotkeyBase && id < SettingsHotkeyBase + static_cast<int>(kHotkeyCount)) {
             BeginHotkeyCapture(static_cast<HotkeyAction>(id - SettingsHotkeyBase));
             return 0;
@@ -2559,12 +3662,16 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             return 0;
         }
         if (id == SettingsDiagnostics) {
-            OpenLogFolder();
+            ShowLogMenu();
+            return 0;
+        }
+        if (id == SettingsSupport) {
+            ShowSupportWindow();
             return 0;
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.4.7-test.3\n\n"
+                L"小窗浏览器 v1.5\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -2582,14 +3689,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             return 0;
         }
         const int notification = HIWORD(wParam);
-        if (id == SettingsStyle && notification == CBN_SELCHANGE) {
-            state_.settings.immersionStyle = static_cast<ImmersionStyle>(ComboValue(settingsControls_.style));
-            state_.settings.Clamp();
-            RefreshOpacityControls();
-            windowModes_.RefreshVisualState();
-            SaveConfiguration();
-        } else if (notification == BN_CLICKED || notification == CBN_SELCHANGE ||
-            notification == EN_KILLFOCUS) {
+        if (notification == BN_CLICKED || notification == CBN_SELCHANGE || notification == EN_KILLFOCUS) {
             ReadSettingsControls();
         }
         return 0;
@@ -2597,47 +3697,88 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
     case WM_HSCROLL:
         if (reinterpret_cast<HWND>(lParam) == settingsControls_.opacitySlider) {
             const int value = static_cast<int>(SendMessageW(settingsControls_.opacitySlider, TBM_GETPOS, 0, 0));
+            if (updatingSettingsControls_ || value == state_.settings.autoHideOpacityPercent) return 0;
             updatingSettingsControls_ = true;
-            SetWindowTextW(settingsControls_.opacityEdit, std::to_wstring(value).c_str());
+            SetTextIfChanged(settingsControls_.opacityEdit, std::to_wstring(value));
             updatingSettingsControls_ = false;
             state_.settings.autoHideOpacityPercent = value;
             windowModes_.RefreshVisualState();
-            SetTimer(window, kSettingsSaveTimerId, 250, nullptr);
+            settingsSavePending_ = SetTimer(window, kSettingsSaveTimerId, 250, nullptr) != 0;
+            if (!settingsSavePending_) SaveConfiguration();
         }
         return 0;
     case WM_TIMER:
+        if (wParam == kSettingsScrollTimerId) {
+            HandleSettingsScrollTick();
+            return 0;
+        }
+        if (wParam == kLogFeedbackTimerId) {
+            if (logFeedbackDeadline_.Consume(GetTickCount64())) LogFeedback(nullptr);
+            return 0;
+        }
+        if (wParam == kStatsTimerId) {
+            if (statsDeadline_.due && GetTickCount64() >= statsDeadline_.due)
+                SetVideoSnapshot(L"视频统计读取超时", "result=timeout", L"读取超时");
+            return 0;
+        }
         if (wParam == kSettingsSaveTimerId) {
             KillTimer(window, kSettingsSaveTimerId);
-            SaveConfiguration();
+            if (settingsSavePending_) SaveConfiguration();
+            settingsSavePending_ = false;
             return 0;
         }
         break;
+    case WM_SETTINGCHANGE:
+        ReadWheelOptions();
+        break;
+    case WM_SHOWWINDOW:
+        if (!wParam) {
+            if (supportWindow_) DestroyWindow(supportWindow_);
+            StopSettingsScroll();
+            settingsDropDown_ = nullptr;
+        }
+        break;
+    case WM_SIZE:
+        StopSettingsScroll();
+        if (wParam != SIZE_MINIMIZED) LayoutSettings(settingsView_.scroll, true);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        const auto dpi = GetDpiForWindow(window);
+        const auto info = reinterpret_cast<MINMAXINFO*>(lParam);
+        info->ptMinTrackSize = {MulDiv(540, dpi, 96), MulDiv(250, dpi, 96)};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        StopSettingsScroll();
+        const auto r = reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(window, nullptr, r->left, r->top, r->right-r->left, r->bottom-r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutSettings(settingsView_.scroll, true);
+        return 0;
+    }
     case WM_VSCROLL: {
-        SCROLLINFO info{sizeof(info), SIF_ALL};
-        GetScrollInfo(window, SB_VERT, &info);
-        int next = info.nPos;
+        StopSettingsScroll();
+        int next = settingsView_.scroll;
+        const int line = MulDiv(30, settingsLayoutDpi_, 96);
         switch (LOWORD(wParam)) {
-        case SB_LINEUP: next -= Scale(30); break;
-        case SB_LINEDOWN: next += Scale(30); break;
-        case SB_PAGEUP: next -= static_cast<int>(info.nPage); break;
-        case SB_PAGEDOWN: next += static_cast<int>(info.nPage); break;
-        case SB_THUMBTRACK: next = info.nTrackPos; break;
-        default: break;
+        case SB_LINEUP: next -= line; break;
+        case SB_LINEDOWN: next += line; break;
+        case SB_PAGEUP: next -= settingsView_.Page(); break;
+        case SB_PAGEDOWN: next += settingsView_.Page(); break;
+        case SB_TOP: next = 0; break;
+        case SB_BOTTOM: next = settingsView_.content; break;
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK: {
+            SCROLLINFO info{sizeof(info), SIF_TRACKPOS};
+            if (GetScrollInfo(window, SB_VERT, &info)) next = info.nTrackPos;
+            break;
         }
-        next = std::clamp(next, info.nMin, std::max(info.nMin, info.nMax - static_cast<int>(info.nPage) + 1));
-        if (next != info.nPos) {
-            ScrollWindowEx(window, 0, info.nPos - next, nullptr, nullptr, nullptr, nullptr,
-                           SW_INVALIDATE | SW_ERASE | SW_SCROLLCHILDREN);
-            info.fMask = SIF_POS;
-            info.nPos = next;
-            SetScrollInfo(window, SB_VERT, &info, TRUE);
-            settingsScrollPosition_ = next;
+        default: return 0;
         }
+        LayoutSettings(next);
         return 0;
     }
     case WM_MOUSEWHEEL:
-        SendMessageW(window, WM_VSCROLL,
-            MAKEWPARAM(GET_WHEEL_DELTA_WPARAM(wParam) > 0 ? SB_LINEUP : SB_LINEDOWN, 0), 0);
+        ScrollSettingsWheel(GET_WHEEL_DELTA_WPARAM(wParam));
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
@@ -2647,11 +3788,9 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         DrawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
         return TRUE;
     case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE) {
-            RedrawWindow(mainWindow_, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-            RedrawWindow(window, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            StopSettingsScroll();
+            if (captureAction_) CancelHotkeyCapture();
         }
         break;
     case WM_CTLCOLOREDIT: {
@@ -2667,18 +3806,32 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         SetBkMode(dc, TRANSPARENT);
         return reinterpret_cast<LRESULT>(theme_.WindowBrush());
     }
-    case WM_ERASEBKGND: {
-        RECT client{}; GetClientRect(window, &client);
-        theme_.FillBackground(reinterpret_cast<HDC>(wParam), client, theme_.Palette().window);
-        return 1;
-    }
+    case WM_ERASEBKGND:
+    case WM_PAINT:
+    case WM_PRINTCLIENT:
+        return PaintPopupSurface(window, message, wParam);
     case WM_CLOSE:
-        KillTimer(window, kSettingsSaveTimerId);
-        SaveConfiguration();
+        StopSettingsScroll();
+        LogFeedback(nullptr);
         CancelHotkeyCapture();
+        ReadSettingsControls();
+        KillTimer(window, kSettingsSaveTimerId);
+        if (settingsSavePending_) SaveConfiguration();
+        settingsSavePending_ = false;
         ShowWindow(window, SW_HIDE);
         return 0;
     case WM_DESTROY:
+        ++statsSerial_;
+        statsDeadline_.Cancel();
+        videoSnapshot_.clear();
+        logFeedbackDeadline_.Cancel();
+        KillTimer(window, kLogFeedbackTimerId);
+        KillTimer(window, kStatsTimerId);
+        StopSettingsScroll();
+        settingsItems_.clear();
+        settingsControls_ = {};
+        settingsDropDown_ = settingsSheet_ = settingsClip_ = settingsPanel_ = nullptr;
+        settingsLinks_.fill(nullptr);
         settingsWindow_ = nullptr;
         return 0;
     default:
@@ -2689,8 +3842,8 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
 
 void Application::ShowBookmarkWindow() {
     if (!bookmarkWindow_) {
-        bookmarkWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kBookmarkWindowClass,
-            L"书签 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+        bookmarkWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, kBookmarkWindowClass,
+            L"书签 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(650), Scale(500), mainWindow_, nullptr, instance_, this);
         if (!bookmarkWindow_) return;
         CenterOwnedWindow(bookmarkWindow_, Scale(650), Scale(500));
@@ -2701,51 +3854,69 @@ void Application::ShowBookmarkWindow() {
 }
 
 void Application::CreateBookmarkControls(HWND window) {
-    bookmarkControls_.list = CreateWindowExW(0, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
-        Scale(18), Scale(18), Scale(240), Scale(400), window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(BookmarkList)), instance_, nullptr);
-    HWND titleLabel = CreateLabel(window, L"标题");
-    MoveWindow(titleLabel, Scale(282), Scale(24), Scale(70), Scale(24), FALSE);
-    bookmarkControls_.title = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-        Scale(282), Scale(52), Scale(330), Scale(30), window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(BookmarkTitle)), instance_, nullptr);
-    HWND urlLabel = CreateLabel(window, L"网址");
-    MoveWindow(urlLabel, Scale(282), Scale(98), Scale(70), Scale(24), FALSE);
-    bookmarkControls_.url = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL,
-        Scale(282), Scale(126), Scale(330), Scale(90), window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(BookmarkUrl)), instance_, nullptr);
-    HWND save = CreateThemedButton(window, L"保存 / 新增", BookmarkSave);
-    HWND open = CreateThemedButton(window, L"打开", BookmarkOpen);
-    HWND remove = CreateThemedButton(window, L"删除", BookmarkDelete);
-    MoveWindow(save, Scale(282), Scale(242), Scale(126), Scale(34), FALSE);
-    MoveWindow(open, Scale(420), Scale(242), Scale(92), Scale(34), FALSE);
-    MoveWindow(remove, Scale(520), Scale(242), Scale(92), Scale(34), FALSE);
-    const HWND controls[] = {bookmarkControls_.list, bookmarkControls_.title,
-        bookmarkControls_.url, titleLabel, urlLabel, save, open, remove};
-    for (HWND control : controls) SetControlFont(control);
+    bookmarkWindow_ = window;
+    auto& ui = bookmarkControls_;
+    ui.search = CreateLibraryEdit(window, BookmarkSearch, L"搜索标题或网址");
+    ui.list = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+        WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(BookmarkList)), instance_, nullptr);
+    ui.titleLabel = CreateLabel(window, L"标题");
+    ui.title = CreateLibraryEdit(window, BookmarkTitle, L"留空则使用网址");
+    ui.urlLabel = CreateLabel(window, L"网址");
+    ui.url = CreateLibraryEdit(window, BookmarkUrl, nullptr, true);
+    CreateThemedButton(window, L"添加书签", BookmarkSave);
+    CreateThemedButton(window, L"打开", BookmarkOpen);
+    CreateThemedButton(window, L"新建", BookmarkNew);
+    CreateThemedButton(window, L"删除", BookmarkDelete);
+    CreateThemedButton(window, L"用当前网页新建", BookmarkCurrent);
+    ui.note = CreateLabel(window, L"");
+    LayoutLibrary(window, false);
 }
 
 void Application::RebuildBookmarkList() {
-    if (!bookmarkControls_.list) return;
-    SendMessageW(bookmarkControls_.list, LB_RESETCONTENT, 0, 0);
-    for (const Bookmark& bookmark : state_.bookmarks) {
-        SendMessageW(bookmarkControls_.list, LB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(bookmark.title.c_str()));
+    if (!bookmarkWindow_ || !bookmarkControls_.list) return;
+    const auto query = TrimWhitespace(WindowText(bookmarkControls_.search));
+    const bool wasSelected = selectedBookmark_ >= 0;
+    selectedBookmark_ = FillLibrary(bookmarkControls_.list, state_.bookmarks, selectedBookmark_,
+        [&](const Bookmark& item) { return MatchesLibraryFilter(item.title, query) || MatchesLibraryFilter(item.url, query); },
+        [](const Bookmark& item) -> const std::wstring& { return item.title.empty() ? item.url : item.title; });
+    if (wasSelected && selectedBookmark_ < 0) {
+        SetTextIfChanged(bookmarkControls_.title, L"");
+        SetTextIfChanged(bookmarkControls_.url, L"");
     }
-    if (selectedBookmark_ >= static_cast<int>(state_.bookmarks.size())) selectedBookmark_ = -1;
-    if (selectedBookmark_ >= 0) SendMessageW(bookmarkControls_.list, LB_SETCURSEL, selectedBookmark_, 0);
+    RefreshBookmarkActions();
+}
+
+void Application::RefreshBookmarkActions() {
+    const bool selected = selectedBookmark_ >= 0 && selectedBookmark_ < static_cast<int>(state_.bookmarks.size());
+    EnableWindow(GetDlgItem(bookmarkWindow_, BookmarkOpen), selected);
+    EnableWindow(GetDlgItem(bookmarkWindow_, BookmarkDelete), selected);
+    SetTextIfChanged(GetDlgItem(bookmarkWindow_, BookmarkSave), selected ? L"保存修改" : L"添加书签");
+    const int count = static_cast<int>(SendMessageW(bookmarkControls_.list, LB_GETCOUNT, 0, 0));
+    const auto note = state_.bookmarks.empty() ? std::wstring(L"还没有书签。可以从当前网页开始。") :
+        count == 0 ? std::wstring(L"没有匹配的书签，试试其他关键词。") :
+        std::to_wstring(count) + L" 个书签，双击可打开。";
+    SetTextIfChanged(bookmarkControls_.note, note);
+}
+
+void Application::NewBookmark(bool current) {
+    selectedBookmark_ = -1;
+    SendMessageW(bookmarkControls_.list, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+    SetTextIfChanged(bookmarkControls_.title, current ? CurrentTitle() : L"");
+    SetTextIfChanged(bookmarkControls_.url, current ? CurrentUrl() : L"");
+    RefreshBookmarkActions();
+    HWND field = current ? bookmarkControls_.title : bookmarkControls_.url;
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 0, -1);
 }
 
 void Application::LoadSelectedBookmark() {
-    const LRESULT selected = SendMessageW(bookmarkControls_.list, LB_GETCURSEL, 0, 0);
-    selectedBookmark_ = selected == LB_ERR ? -1 : static_cast<int>(selected);
-    if (selectedBookmark_ < 0 || selectedBookmark_ >= static_cast<int>(state_.bookmarks.size())) return;
+    selectedBookmark_ = SelectedLibraryIndex(bookmarkControls_.list, state_.bookmarks.size());
+    if (selectedBookmark_ < 0) return;
     const Bookmark& bookmark = state_.bookmarks[static_cast<size_t>(selectedBookmark_)];
-    SetWindowTextW(bookmarkControls_.title, bookmark.title.c_str());
-    SetWindowTextW(bookmarkControls_.url, bookmark.url.c_str());
+    SetTextIfChanged(bookmarkControls_.title, bookmark.title);
+    SetTextIfChanged(bookmarkControls_.url, bookmark.url);
+    RefreshBookmarkActions();
 }
 
 LRESULT CALLBACK Application::BookmarkWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2760,6 +3931,10 @@ LRESULT CALLBACK Application::BookmarkWindowProc(HWND window, UINT message, WPAR
 }
 
 LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
+        inputGuard_.Refresh();
+        PostMessageW(mainWindow_, kMessageInputFocusChanged, 0, 0);
+    }
     switch (message) {
     case WM_CREATE:
         CreateBookmarkControls(window);
@@ -2768,59 +3943,68 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
         return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
-        if (id == BookmarkList && HIWORD(wParam) == LBN_SELCHANGE) LoadSelectedBookmark();
-        else if (id == BookmarkList && HIWORD(wParam) == LBN_DBLCLK) {
-            LoadSelectedBookmark();
-            if (selectedBookmark_ >= 0) {
-                NavigateTo(state_.bookmarks[static_cast<size_t>(selectedBookmark_)].url);
-                ShowWindow(window, SW_HIDE);
+        if (id == IDCANCEL) ShowWindow(window, SW_HIDE);
+        else if (id == BookmarkSearch && HIWORD(wParam) == EN_CHANGE) RebuildBookmarkList();
+        else if (id == BookmarkList && HIWORD(wParam) == LBN_SELCHANGE) LoadSelectedBookmark();
+        else if (id == BookmarkNew || id == BookmarkCurrent) NewBookmark(id == BookmarkCurrent);
+        else if ((id == BookmarkList && HIWORD(wParam) == LBN_DBLCLK) || id == BookmarkOpen ||
+                 (id == IDOK && GetFocus() == bookmarkControls_.list)) {
+            const int index = SelectedLibraryIndex(bookmarkControls_.list, state_.bookmarks.size());
+            if (index >= 0 && NavigateTo(state_.bookmarks[index].url)) ShowWindow(window, SW_HIDE);
+        } else if (id == IDOK && GetFocus() == bookmarkControls_.search) {
+            if (SendMessageW(bookmarkControls_.list, LB_GETCOUNT, 0, 0) > 0) {
+                SendMessageW(bookmarkControls_.list, LB_SETCURSEL, 0, 0);
+                LoadSelectedBookmark();
+                SetFocus(bookmarkControls_.list);
             }
-        } else if (id == BookmarkSave) {
-            Bookmark value{WindowText(bookmarkControls_.title),
-                           NormalizeInputUrl(WindowText(bookmarkControls_.url))};
+        } else if (id == BookmarkSave || id == IDOK) {
+            const auto raw = TrimWhitespace(WindowText(bookmarkControls_.url));
+            const auto url = NormalizeInputUrl(raw);
+            if (raw.empty() || raw.find_first_of(L"\r\n") != std::wstring::npos || !IsSupportedWebNavigationUrl(url)) {
+                SetTextIfChanged(bookmarkControls_.note, L"请输入一行有效网址。");
+                SetFocus(bookmarkControls_.url);
+                return 0;
+            }
+            Bookmark value{TrimWhitespace(WindowText(bookmarkControls_.title)), url};
             if (value.title.empty()) value.title = value.url;
             if (selectedBookmark_ >= 0 && selectedBookmark_ < static_cast<int>(state_.bookmarks.size())) {
-                state_.bookmarks[static_cast<size_t>(selectedBookmark_)] = std::move(value);
+                state_.bookmarks[selectedBookmark_] = std::move(value);
             } else {
                 state_.bookmarks.push_back(std::move(value));
                 selectedBookmark_ = static_cast<int>(state_.bookmarks.size()) - 1;
             }
-            RebuildBookmarkList(); UpdateBookmarkStar(); SaveConfiguration();
-        } else if (id == BookmarkOpen && selectedBookmark_ >= 0 &&
-                   selectedBookmark_ < static_cast<int>(state_.bookmarks.size())) {
-            NavigateTo(state_.bookmarks[static_cast<size_t>(selectedBookmark_)].url);
-            ShowWindow(window, SW_HIDE);
+            if (GetWindowTextLengthW(bookmarkControls_.search)) SetWindowTextW(bookmarkControls_.search, L"");
+            else RebuildBookmarkList();
+            LoadSelectedBookmark();
+            UpdateBookmarkStar();
+            SaveConfiguration();
         } else if (id == BookmarkDelete && selectedBookmark_ >= 0 &&
                    selectedBookmark_ < static_cast<int>(state_.bookmarks.size())) {
-            state_.bookmarks.erase(state_.bookmarks.begin() + selectedBookmark_);
-            selectedBookmark_ = -1;
-            SetWindowTextW(bookmarkControls_.title, L"");
-            SetWindowTextW(bookmarkControls_.url, L"");
-            RebuildBookmarkList(); UpdateBookmarkStar(); SaveConfiguration();
+            const int index = selectedBookmark_;
+            if (MessageBoxW(window, L"删除选中的书签？", L"删除书签",
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES && index == selectedBookmark_) {
+                state_.bookmarks.erase(state_.bookmarks.begin() + index);
+                NewBookmark(false);
+                RebuildBookmarkList();
+                UpdateBookmarkStar();
+                SaveConfiguration();
+            }
         }
         return 0;
     }
-    case WM_SIZE: {
-        RECT client{}; GetClientRect(window, &client);
-        const int margin = Scale(18), split = Scale(250), rightX = Scale(282);
-        MoveWindow(bookmarkControls_.list, margin, margin, split - margin,
-                   std::max(Scale(120), static_cast<int>(client.bottom) - margin * 2), TRUE);
-        MoveWindow(bookmarkControls_.title, rightX, Scale(52),
-                   std::max(Scale(160), static_cast<int>(client.right) - rightX - margin), Scale(30), TRUE);
-        MoveWindow(bookmarkControls_.url, rightX, Scale(126),
-                   std::max(Scale(160), static_cast<int>(client.right) - rightX - margin), Scale(90), TRUE);
+    case WM_SIZE: LayoutLibrary(window, false); return 0;
+    case WM_GETMINMAXINFO: {
+        const auto dpi = GetDpiForWindow(window);
+        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {MulDiv(520, dpi, 96), MulDiv(420, dpi, 96)};
         return 0;
     }
-    case WM_DRAWITEM:
-        DrawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)); return TRUE;
-    case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE) {
-            RedrawWindow(mainWindow_, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-            RedrawWindow(window, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-        }
-        break;
+    case WM_DPICHANGED: {
+        const RECT& r = *reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(window, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutLibrary(window, false);
+        return 0;
+    }
+    case WM_DRAWITEM: DrawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)); return TRUE;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC dc = reinterpret_cast<HDC>(wParam); SetTextColor(dc, theme_.Palette().text);
@@ -2830,12 +4014,12 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
         HDC dc = reinterpret_cast<HDC>(wParam); SetTextColor(dc, theme_.Palette().text);
         SetBkMode(dc, TRANSPARENT); return reinterpret_cast<LRESULT>(theme_.WindowBrush());
     }
-    case WM_ERASEBKGND: {
-        RECT client{}; GetClientRect(window, &client);
-        theme_.FillBackground(reinterpret_cast<HDC>(wParam), client, theme_.Palette().window); return 1;
-    }
+    case WM_ERASEBKGND:
+    case WM_PAINT:
+    case WM_PRINTCLIENT:
+        return PaintPopupSurface(window, message, wParam);
     case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
-    case WM_DESTROY: bookmarkWindow_ = nullptr; return 0;
+    case WM_DESTROY: bookmarkWindow_ = nullptr; bookmarkControls_ = {}; return 0;
     default: break;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -2843,8 +4027,8 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
 
 void Application::ShowPresetWindow() {
     if (!presetWindow_) {
-        presetWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, kPresetWindowClass,
-            L"场景预设 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+        presetWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_COMPOSITED, kPresetWindowClass,
+            L"场景预设 · 小窗浏览器", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(620), Scale(490), mainWindow_, nullptr, instance_, this);
         if (!presetWindow_) return;
         CenterOwnedWindow(presetWindow_, Scale(620), Scale(490));
@@ -2855,56 +4039,68 @@ void Application::ShowPresetWindow() {
 }
 
 void Application::CreatePresetControls(HWND window) {
-    presetControls_.list = CreateWindowExW(0, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
-        Scale(18), Scale(18), Scale(250), Scale(365), window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(PresetList)), instance_, nullptr);
-    HWND label = CreateLabel(window, L"预设名称");
-    MoveWindow(label, Scale(292), Scale(24), Scale(220), Scale(24), FALSE);
-    presetControls_.name = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-        Scale(292), Scale(54), Scale(290), Scale(30), window,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(PresetName)), instance_, nullptr);
-    HWND apply = CreateThemedButton(window, L"一键应用", PresetApply);
-    HWND add = CreateThemedButton(window, L"保存当前场景", PresetAdd);
-    HWND rename = CreateThemedButton(window, L"重命名", PresetSaveName);
-    HWND remove = CreateThemedButton(window, L"删除", PresetDelete);
-    HWND reset = CreateThemedButton(window, L"恢复默认设置", PresetReset);
-    MoveWindow(apply, Scale(292), Scale(110), Scale(140), Scale(35), FALSE);
-    MoveWindow(add, Scale(442), Scale(110), Scale(140), Scale(35), FALSE);
-    MoveWindow(rename, Scale(292), Scale(158), Scale(140), Scale(35), FALSE);
-    MoveWindow(remove, Scale(442), Scale(158), Scale(140), Scale(35), FALSE);
-    MoveWindow(reset, Scale(292), Scale(220), Scale(180), Scale(35), FALSE);
-    HWND note = CreateWindowExW(0, L"STATIC",
-        L"预设保存窗口、沉浸参数、热键及全部标签页；主题和 GPU 模式保持全局。\r\n\r\n应用预设不会删除书签；会恢复保存时的标签页。",
-        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_EDITCONTROL | SS_NOPREFIX,
-        Scale(292), Scale(272), Scale(290), Scale(130), window, nullptr, instance_, nullptr);
-    const HWND controls[] = {presetControls_.list, presetControls_.name, label, apply,
-        add, rename, remove, reset, note};
-    for (HWND control : controls) SetControlFont(control);
+    presetWindow_ = window;
+    auto& ui = presetControls_;
+    ui.search = CreateLibraryEdit(window, PresetSearch, L"搜索预设");
+    ui.list = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+        WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+        0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(PresetList)), instance_, nullptr);
+    ui.nameLabel = CreateLabel(window, L"预设名称");
+    ui.name = CreateLibraryEdit(window, PresetName, L"留空自动命名");
+    CreateThemedButton(window, L"应用预设", PresetApply);
+    CreateThemedButton(window, L"另存为新预设", PresetAdd);
+    CreateThemedButton(window, L"重命名", PresetSaveName);
+    CreateThemedButton(window, L"更新所选", PresetUpdate);
+    CreateThemedButton(window, L"删除", PresetDelete);
+    CreateThemedButton(window, L"恢复默认设置", PresetReset);
+    ui.note = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_EDITCONTROL | SS_NOPREFIX,
+        0, 0, 0, 0, window, nullptr, instance_, nullptr);
+    LayoutLibrary(window, true);
 }
 
 void Application::RebuildPresetList() {
-    if (!presetControls_.list) return;
-    SendMessageW(presetControls_.list, LB_RESETCONTENT, 0, 0);
-    for (const Preset& preset : state_.presets) {
-        SendMessageW(presetControls_.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.name.c_str()));
+    if (!presetWindow_ || !presetControls_.list) return;
+    const auto query = TrimWhitespace(WindowText(presetControls_.search));
+    const bool wasSelected = selectedPreset_ >= 0;
+    selectedPreset_ = FillLibrary(presetControls_.list, state_.presets, selectedPreset_,
+        [&](const Preset& item) { return MatchesLibraryFilter(item.name, query); },
+        [](const Preset& item) -> const std::wstring& { return item.name; });
+    if (wasSelected && selectedPreset_ < 0) SetTextIfChanged(presetControls_.name, L"");
+    RefreshPresetActions();
+}
+
+void Application::RefreshPresetActions() {
+    const bool selected = selectedPreset_ >= 0 && selectedPreset_ < static_cast<int>(state_.presets.size());
+    for (int id : {PresetApply, PresetDelete, PresetSaveName, PresetUpdate})
+        EnableWindow(GetDlgItem(presetWindow_, id), selected);
+    std::wstring note;
+    if (selected) {
+        const auto& preset = state_.presets[selectedPreset_];
+        const auto& rect = preset.normalRect;
+        note = std::to_wstring(preset.tabs.size()) + L" 个标签页  ·  ";
+        if (preset.maximized) note += L"无缝最大化";
+        else note += std::to_wstring(rect.right - rect.left) + L" × " + std::to_wstring(rect.bottom - rect.top);
+        note += preset.immersionStyle == ImmersionStyle::Hole ? L"\r\n圆形挖孔" : L"\r\n整体透明";
+        if (preset.fixedWebZoomEnabled) note += L"  ·  缩放 " + std::to_wstring(preset.fixedWebZoomPercent) + L"%";
+        note += L"\r\n\r\n应用会替换当前标签页、窗口和快捷键设置。书签、主题和渲染模式保持不变。";
+    } else if (SendMessageW(presetControls_.list, LB_GETCOUNT, 0, 0) == 0 && !state_.presets.empty()) {
+        note = L"没有匹配的预设，试试其他关键词。";
+    } else {
+        note = L"另存会记录当前标签页、窗口、沉浸参数和快捷键。\r\n\r\n选择预设可预览详情，双击即可应用。";
     }
-    if (selectedPreset_ >= static_cast<int>(state_.presets.size())) selectedPreset_ = -1;
-    if (selectedPreset_ >= 0) SendMessageW(presetControls_.list, LB_SETCURSEL, selectedPreset_, 0);
+    SetTextIfChanged(presetControls_.note, note);
 }
 
 void Application::LoadSelectedPreset() {
-    const LRESULT selected = SendMessageW(presetControls_.list, LB_GETCURSEL, 0, 0);
-    selectedPreset_ = selected == LB_ERR ? -1 : static_cast<int>(selected);
-    if (selectedPreset_ >= 0 && selectedPreset_ < static_cast<int>(state_.presets.size())) {
-        SetWindowTextW(presetControls_.name, state_.presets[static_cast<size_t>(selectedPreset_)].name.c_str());
-    }
+    selectedPreset_ = SelectedLibraryIndex(presetControls_.list, state_.presets.size());
+    if (selectedPreset_ >= 0) SetTextIfChanged(presetControls_.name, state_.presets[selectedPreset_].name);
+    RefreshPresetActions();
 }
 
 void Application::AddCurrentPreset() {
     std::wstring name = WindowText(presetControls_.name);
-    if (TrimWhitespace(name).empty()) {
+    if (TrimWhitespace(name).empty() || (selectedPreset_ >= 0 &&
+        selectedPreset_ < static_cast<int>(state_.presets.size()) && name == state_.presets[selectedPreset_].name)) {
         size_t suffix = state_.presets.size() + 1;
         std::vector<std::wstring> names;
         names.reserve(state_.presets.size());
@@ -2915,9 +4111,12 @@ void Application::AddCurrentPreset() {
     } else if (!NormalizeAndValidatePresetName(name, -1)) {
         return;
     }
+    windowModes_.UpdateNormalRectFromWindow();
     state_.presets.push_back(CapturePreset(name));
     selectedPreset_ = static_cast<int>(state_.presets.size()) - 1;
-    RebuildPresetList();
+    if (GetWindowTextLengthW(presetControls_.search)) SetWindowTextW(presetControls_.search, L"");
+    else RebuildPresetList();
+    LoadSelectedPreset();
     SaveConfiguration();
 }
 
@@ -2946,7 +4145,7 @@ bool Application::NormalizeAndValidatePresetName(std::wstring& name, int ignored
 
 void Application::ResetToDefaults() {
     if (MessageBoxW(presetWindow_, L"恢复默认窗口与功能设置？书签和标签页不会删除。",
-                    L"恢复默认", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+                    L"恢复默认", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
     const ThemeMode retainedTheme = state_.settings.themeMode;
     const RenderMode retainedRender = state_.settings.renderMode;
     state_.settings = AppSettings{};
@@ -2958,8 +4157,12 @@ void Application::ResetToDefaults() {
     state_.hotkeys = DefaultHotkeys();
     inputGuard_.SetEnabled(state_.settings.disableHotkeysOnTyping);
     RECT rect{100, 100, 1100, 700};
+    ++fullscreenSerial_;
+    pendingVideoFit_.reset();
     windowModes_.ApplyPresetGeometry(rect, false);
-    windowModes_.RefreshVisualState();
+    SetTextIfChanged(maximizeButton_, L"□");
+    state_.immersionActive = false;
+    hotkeys_.SetImmersiveWebFullscreen(false);
     RefreshTrayMode(); RefreshHotkeys(); RefreshSettingsControls(); SaveConfiguration();
 }
 
@@ -2975,6 +4178,10 @@ LRESULT CALLBACK Application::PresetWindowProc(HWND window, UINT message, WPARAM
 }
 
 LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
+        inputGuard_.Refresh();
+        PostMessageW(mainWindow_, kMessageInputFocusChanged, 0, 0);
+    }
     switch (message) {
     case WM_CREATE:
         CreatePresetControls(window);
@@ -2983,34 +4190,65 @@ LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wPara
         return 0;
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
-        if (id == PresetList && HIWORD(wParam) == LBN_SELCHANGE) LoadSelectedPreset();
+        if (id == IDCANCEL) ShowWindow(window, SW_HIDE);
+        else if (id == PresetSearch && HIWORD(wParam) == EN_CHANGE) RebuildPresetList();
+        else if (id == IDOK && GetFocus() == presetControls_.search) {
+            if (SendMessageW(presetControls_.list, LB_GETCOUNT, 0, 0) > 0) {
+                SendMessageW(presetControls_.list, LB_SETCURSEL, 0, 0);
+                LoadSelectedPreset();
+                SetFocus(presetControls_.list);
+            }
+        }
+        else if (id == PresetList && HIWORD(wParam) == LBN_SELCHANGE) LoadSelectedPreset();
         else if (id == PresetList && HIWORD(wParam) == LBN_DBLCLK) { LoadSelectedPreset(); ApplySelectedPreset(); }
-        else if (id == PresetApply) ApplySelectedPreset();
+        else if (id == PresetApply || (id == IDOK && GetFocus() == presetControls_.list)) ApplySelectedPreset();
         else if (id == PresetAdd) AddCurrentPreset();
         else if (id == PresetSaveName && selectedPreset_ >= 0 &&
                  selectedPreset_ < static_cast<int>(state_.presets.size())) {
             std::wstring name = WindowText(presetControls_.name);
             if (NormalizeAndValidatePresetName(name, selectedPreset_)) {
                 state_.presets[static_cast<size_t>(selectedPreset_)].name = std::move(name);
-                RebuildPresetList(); SaveConfiguration();
+                if (GetWindowTextLengthW(presetControls_.search)) SetWindowTextW(presetControls_.search, L"");
+                else RebuildPresetList();
+                LoadSelectedPreset();
+                SaveConfiguration();
             }
-        } else if (id == PresetDelete && selectedPreset_ >= 0 &&
+        } else if ((id == PresetDelete || id == PresetUpdate) && selectedPreset_ >= 0 &&
                    selectedPreset_ < static_cast<int>(state_.presets.size())) {
-            state_.presets.erase(state_.presets.begin() + selectedPreset_);
-            selectedPreset_ = -1; SetWindowTextW(presetControls_.name, L"");
-            RebuildPresetList(); SaveConfiguration();
+            const int index = selectedPreset_;
+            const bool update = id == PresetUpdate;
+            const auto name = state_.presets[index].name;
+            const auto question = update ? L"用当前窗口、标签页和快捷键覆盖“" + name + L"”的设置？" :
+                                           L"删除预设“" + name + L"”？";
+            if (MessageBoxW(window, question.c_str(), update ? L"更新预设" : L"删除预设",
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES || selectedPreset_ != index) return 0;
+            if (update) {
+                windowModes_.UpdateNormalRectFromWindow();
+                state_.presets[index] = CapturePreset(name);
+                SetTextIfChanged(presetControls_.name, name);
+            } else {
+                state_.presets.erase(state_.presets.begin() + index);
+                selectedPreset_ = -1;
+                SetTextIfChanged(presetControls_.name, L"");
+            }
+            RebuildPresetList();
+            SaveConfiguration();
         } else if (id == PresetReset) ResetToDefaults();
         return 0;
     }
+    case WM_SIZE: LayoutLibrary(window, true); return 0;
+    case WM_GETMINMAXINFO: {
+        const auto dpi = GetDpiForWindow(window);
+        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {MulDiv(520, dpi, 96), MulDiv(430, dpi, 96)};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const RECT& r = *reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(window, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutLibrary(window, true);
+        return 0;
+    }
     case WM_DRAWITEM: DrawOwnerItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)); return TRUE;
-    case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE) {
-            RedrawWindow(mainWindow_, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-            RedrawWindow(window, nullptr, nullptr,
-                         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-        }
-        break;
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
         HDC dc = reinterpret_cast<HDC>(wParam); SetTextColor(dc, theme_.Palette().text);
@@ -3020,12 +4258,12 @@ LRESULT Application::HandlePresetMessage(HWND window, UINT message, WPARAM wPara
         HDC dc = reinterpret_cast<HDC>(wParam); SetTextColor(dc, theme_.Palette().text);
         SetBkMode(dc, TRANSPARENT); return reinterpret_cast<LRESULT>(theme_.WindowBrush());
     }
-    case WM_ERASEBKGND: {
-        RECT client{}; GetClientRect(window, &client);
-        theme_.FillBackground(reinterpret_cast<HDC>(wParam), client, theme_.Palette().window); return 1;
-    }
+    case WM_ERASEBKGND:
+    case WM_PAINT:
+    case WM_PRINTCLIENT:
+        return PaintPopupSurface(window, message, wParam);
     case WM_CLOSE: ShowWindow(window, SW_HIDE); return 0;
-    case WM_DESTROY: presetWindow_ = nullptr; return 0;
+    case WM_DESTROY: presetWindow_ = nullptr; presetControls_ = {}; return 0;
     default: break;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -3061,7 +4299,8 @@ void Application::ToggleMaximizedLogged(const char* reason) {
     const RECT prior = windowModes_.NormalRect();
     LogWindowState("window.mode.before", "action=maximize reason=" + std::string(reason));
     windowModes_.ToggleMaximized();
-    SetWindowTextW(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
+    ApplyPendingFullscreenFit();
+    SetTextIfChanged(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
     LogWindowState("window.mode.changed",
         "reason=" + std::string(reason) + " from=" + ModeLog(before) +
         " previous_normal=" + RectLog(prior));
@@ -3071,9 +4310,14 @@ void Application::SaveConfiguration() {
     if (!mainWindow_ || shuttingDown_) return;
     windowModes_.UpdateNormalRectFromWindow();
     state_.session.normalRect = windowModes_.NormalRect();
-    state_.session.maximized = windowModes_.IsSeamlessMaximized();
+    state_.session.maximized = windowModes_.RestoreMaximized();
     state_.session.activeTab = state_.currentTabIndex;
     const bool success = config_.Save(state_, state_.session.normalRect, state_.session.maximized);
+    const bool failed = !success;
+    if (configError_ != failed) {
+        configError_ = failed;
+        RefreshWindowCaption();
+    }
     // Tab switches and settings edits save frequently; log only a changed
     // window rectangle/mode or a failure, never every config write.
     const bool changed = !lastSavedWindowRect_ ||
@@ -3104,6 +4348,7 @@ void Application::ApplyPreset(const Preset& preset) {
     state_.settings.snapThreshold = preset.snapThreshold;
     state_.settings.holeOpacityPercent = preset.holeOpacityPercent;
     state_.settings.autoHideOpacityPercent = preset.autoHideOpacityPercent;
+    state_.settings.hoverOpacityPercent = preset.hoverOpacityPercent;
     state_.settings.holdPlaybackRate = preset.holdPlaybackRate;
     state_.settings.fixedWebZoomEnabled = preset.fixedWebZoomEnabled;
     state_.settings.fixedWebZoomPercent = preset.fixedWebZoomPercent;
@@ -3121,11 +4366,16 @@ void Application::ApplyPreset(const Preset& preset) {
     state_.settings.Clamp();
     state_.hotkeys = preset.hotkeys;
     webZoom_.Configure(state_.settings);
+    ++fullscreenSerial_;
+    pendingVideoFit_.reset();
     windowModes_.ApplyPresetGeometry(preset.normalRect, preset.maximized);
-    windowModes_.RefreshVisualState();
+    SetTextIfChanged(maximizeButton_, preset.maximized ? L"❐" : L"□");
+    state_.immersionActive = false;
+    hotkeys_.SetImmersiveWebFullscreen(false);
     LogWindowState("window.preset.applied",
         "requested=" + RectLog(preset.normalRect) +
         " requested_maximized=" + std::to_string(preset.maximized ? 1 : 0));
+    lastClosed_ = {};
     if (!preset.tabs.empty()) {
         state_.tabs = preset.tabs;
         for (TabData& tab : state_.tabs) {
@@ -3147,13 +4397,14 @@ Preset Application::CapturePreset(const std::wstring& name) const {
     Preset preset;
     preset.name = name;
     preset.normalRect = windowModes_.NormalRect();
-    preset.maximized = windowModes_.IsSeamlessMaximized();
+    preset.maximized = windowModes_.RestoreMaximized();
     preset.holeRadius = state_.settings.holeRadius;
     preset.holeRefreshMs = state_.settings.holeRefreshMs;
     preset.blankPageCheckSeconds = state_.settings.blankPageCheckSeconds;
     preset.snapThreshold = state_.settings.snapThreshold;
     preset.holeOpacityPercent = state_.settings.holeOpacityPercent;
     preset.autoHideOpacityPercent = state_.settings.autoHideOpacityPercent;
+    preset.hoverOpacityPercent = state_.settings.hoverOpacityPercent;
     preset.holdPlaybackRate = state_.settings.holdPlaybackRate;
     preset.fixedWebZoomEnabled = state_.settings.fixedWebZoomEnabled;
     preset.fixedWebZoomPercent = state_.settings.fixedWebZoomPercent;
@@ -3174,14 +4425,19 @@ Preset Application::CapturePreset(const std::wstring& name) const {
 }
 
 void Application::SetControlFont(HWND control, HFONT font) const {
-    if (control) SendMessageW(control, WM_SETFONT,
-        reinterpret_cast<WPARAM>(font ? font : uiFont_), TRUE);
+    if (!control) return;
+    if (!font) font = FontForDpi(GetDpiForWindow(control));
+    if (font && reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) != font) {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        InvalidateRect(control, nullptr, FALSE);
+    }
 }
 
 HWND Application::CreateThemedButton(HWND parent, const wchar_t* text, int id) const {
     HWND button = CreateWindowExW(0, L"BUTTON", text,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
+    SetWindowSubclass(button, ButtonHoverProc, kButtonHoverId, 0);
     SetControlFont(button);
     return button;
 }

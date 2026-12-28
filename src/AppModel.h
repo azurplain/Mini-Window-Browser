@@ -70,13 +70,16 @@ inline std::array<HotkeyBinding, kHotkeyCount> DefaultHotkeys() {
     }};
 }
 
+inline constexpr int kDefaultHoleRefreshMs = 15;
+
 struct AppSettings {
     int holeRadius = 400;
-    int holeRefreshMs = 16;
+    int holeRefreshMs = kDefaultHoleRefreshMs;
     int blankPageCheckSeconds = 5;
     int snapThreshold = 20;
     int holeOpacityPercent = 100;
     int autoHideOpacityPercent = 100;
+    int hoverOpacityPercent = 0;
     int holdPlaybackRate = 3;
     int fixedWebZoomPercent = 100;
     bool fixedWebZoomEnabled = false;
@@ -95,6 +98,8 @@ struct AppSettings {
     int logRetentionDays = 7;
     std::wstring homeUrl = L"https://www.bilibili.com";
 
+    bool operator==(const AppSettings&) const = default;
+
     void Clamp() {
         holeRadius = std::clamp(holeRadius, 0, 4000);
         holeRefreshMs = std::clamp(holeRefreshMs, 10, 100);
@@ -103,6 +108,7 @@ struct AppSettings {
             logRetentionDays = 7;
         snapThreshold = std::clamp(snapThreshold, 0, 200);
         holeOpacityPercent = std::clamp(holeOpacityPercent, 0, 100);
+        hoverOpacityPercent = std::clamp(hoverOpacityPercent, 0, 100);
         autoHideOpacityPercent = std::clamp(autoHideOpacityPercent, 0, 100);
         holdPlaybackRate = std::clamp(holdPlaybackRate, 2, 5);
         fixedWebZoomPercent = std::clamp(fixedWebZoomPercent, 25, 500);
@@ -127,11 +133,12 @@ struct Preset {
     RECT normalRect{100, 100, 1100, 700};
     bool maximized = false;
     int holeRadius = 400;
-    int holeRefreshMs = 16;
+    int holeRefreshMs = kDefaultHoleRefreshMs;
     int blankPageCheckSeconds = 5;
     int snapThreshold = 20;
     int holeOpacityPercent = 100;
     int autoHideOpacityPercent = 100;
+    int hoverOpacityPercent = 0;
     int holdPlaybackRate = 3;
     int fixedWebZoomPercent = 100;
     bool fixedWebZoomEnabled = false;

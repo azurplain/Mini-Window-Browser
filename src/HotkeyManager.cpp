@@ -40,10 +40,11 @@ bool HotkeyManager::Start(HWND window, std::array<HotkeyBinding, kHotkeyCount>* 
 void HotkeyManager::Stop() {
     CancelActiveGesture();
     if (window_) {
-        for (const HotkeyBinding& binding : bindings_ ? *bindings_ : DefaultHotkeys()) {
-            UnregisterHotKey(window_, binding.id);
+        for (const auto& item : active_) {
+            if (item.id && !item.Mouse()) UnregisterHotKey(window_, item.id);
         }
     }
+    active_ = {};
     if (keyboardHook_) {
         UnhookWindowsHookEx(keyboardHook_);
         keyboardHook_ = nullptr;
@@ -74,51 +75,51 @@ void HotkeyManager::Stop() {
 }
 
 void HotkeyManager::Refresh(bool hidden, bool backgroundMediaHotkeys, bool inputSuppressed) {
-    hidden_ = hidden;
-    backgroundMediaHotkeys_ = backgroundMediaHotkeys;
     inputSuppressed_ = inputSuppressed;
     registrationErrors_.clear();
     if (!window_ || !bindings_) return;
 
-    CancelActiveGesture();
-    // A foreground transition can make the low-level key-up arrive after the
-    // registration set changes. Do not let that stale state block the next
-    // global seek press when focus is outside the browser.
-    keyboardDown_.fill(false);
-    mouseDown_.fill(false);
-    for (const HotkeyBinding& binding : *bindings_) {
-        UnregisterHotKey(window_, binding.id);
+    const auto requested = RequestedHotkeys(*bindings_, hidden, backgroundMediaHotkeys, inputSuppressed);
+    if (pending_) {
+        const size_t index = HotkeyIndex(pending_->action);
+        if (active_[index] != requested[index]) CancelActiveGesture();
     }
-    for (size_t index = 0; index < kHotkeyCount; ++index) {
-        const HotkeyAction action = static_cast<HotkeyAction>(index);
-        const HotkeyBinding& binding = (*bindings_)[index];
-        if (inputSuppressed_) continue;
-        if (!binding.enabled || !IsActionActive(action) || IsMouseKey(binding.virtualKey)) continue;
-        if (!RegisterHotKey(window_, binding.id, binding.modifiers | MOD_NOREPEAT, binding.virtualKey)) {
+    // A retry for one conflict must not break another key's hold/release pair.
+    for (size_t index = 0; index < active_.size(); ++index) {
+        const auto& old = active_[index];
+        if (!old.id || old == requested[index]) continue;
+        if (const auto mouseIndex = MouseStateIndex(old.key)) mouseDown_[*mouseIndex] = false;
+        else if (old.key < keyboardDown_.size()) keyboardDown_[old.key] = false;
+    }
+    UpdateHotkeyRegistrations(active_, requested,
+        [this](int id) { UnregisterHotKey(window_, id); },
+        [this](size_t index, const ActiveHotkey& item) {
+            if (RegisterHotKey(window_, item.id, item.modifiers | MOD_NOREPEAT, item.key)) return true;
+            const auto& binding = (*bindings_)[index];
             registrationErrors_.push_back(binding.displayName + L"（" + HotkeyDisplayText(binding) + L"）");
-        }
-    }
+            return false;
+        });
     UpdateRawMouseRegistration();
 }
 
-bool HotkeyManager::HandleHotkeyMessage(int identifier) {
-    const auto action = FindById(identifier);
-    if (!action || !IsActionActive(*action)) return false;
-    const HotkeyBinding& binding = (*bindings_)[HotkeyIndex(*action)];
-    if (!binding.enabled) return false;
-    if (*action == HotkeyAction::SeekBackward || *action == HotkeyAction::SeekForward) {
+bool HotkeyManager::HandleHotkeyMessage(int identifier, LPARAM chord) {
+    const auto item = std::find_if(active_.begin(), active_.end(),
+        [=](const auto& hotkey) { return hotkey.MatchesMessage(identifier, chord); });
+    if (item == active_.end()) return false;
+    const auto action = static_cast<HotkeyAction>(item - active_.begin());
+    if (action == HotkeyAction::SeekBackward || action == HotkeyAction::SeekForward) {
         // When focus is outside the browser, the low-level hook owns both the
         // key-down and key-up messages. Ignore a duplicate WM_HOTKEY so it
         // cannot replace that message-tracked gesture with an async-state one.
         const bool hookGesturePending = pending_ && pending_->releaseByMessage &&
-            !pending_->mouse && pending_->virtualKey == binding.virtualKey;
+            !pending_->mouse && pending_->virtualKey == item->key;
         if (hookGesturePending ||
-            (binding.virtualKey < keyboardDown_.size() && keyboardDown_[binding.virtualKey])) {
+            (item->key < keyboardDown_.size() && keyboardDown_[item->key])) {
             return true;
         }
-        BeginGesture(*action, binding.virtualKey, false);
+        BeginGesture(action, item->key, false);
     } else {
-        TriggerAction(*action);
+        TriggerAction(action);
     }
     return true;
 }
@@ -150,7 +151,7 @@ bool HotkeyManager::HandleMouseMessage(WPARAM virtualKeyValue, LPARAM packedStat
         return true;
     }
     if (!down) return false;
-    const auto action = FindMouseAction(virtualKey, modifiers);
+    const auto action = FindAction(virtualKey, modifiers, true);
     if (!action) return false;
     if (*action == HotkeyAction::SeekBackward || *action == HotkeyAction::SeekForward) {
         BeginGesture(*action, virtualKey, true);
@@ -190,7 +191,7 @@ bool HotkeyManager::HandleKeyboardMessage(WPARAM virtualKeyValue, LPARAM packedS
         return true;
     }
     if (!down) return false;
-    const auto action = FindKeyboardAction(virtualKey, modifiers);
+    const auto action = FindAction(virtualKey, modifiers, false);
     if (!action) return false;
     if (*action == HotkeyAction::SeekBackward || *action == HotkeyAction::SeekForward) {
         BeginGesture(*action, virtualKey, false, true);
@@ -210,7 +211,7 @@ void HotkeyManager::Tick() {
         ReleaseGesture();
         return;
     }
-    if (pending_->releaseByMessage && ShouldForceReleaseMessageGesture(
+    if ((pending_->mouse || pending_->releaseByMessage) && ShouldForceReleaseMessageGesture(
             GetTickCount64() - pending_->startedAt,
             (GetAsyncKeyState(static_cast<int>(pending_->virtualKey)) & 0x8000) != 0)) {
         ReleaseGesture();
@@ -224,9 +225,10 @@ void HotkeyManager::Tick() {
 
 void HotkeyManager::CancelActiveGesture() {
     if (!pending_) return;
-    if (pending_->holding && callback_) callback_(pending_->action, HotkeyGesture::HoldStop);
+    const PendingGesture gesture = *pending_;
     pending_.reset();
     if (window_) KillTimer(window_, kHotkeyHoldTimerId);
+    if (gesture.holding && callback_) callback_(gesture.action, HotkeyGesture::HoldStop);
 }
 
 void HotkeyManager::BeginMouseCapture(CaptureCallback callback) {
@@ -251,13 +253,12 @@ LRESULT CALLBACK HotkeyManager::KeyboardHookProc(int code, WPARAM message, LPARA
     // Let controls in this process receive ordinary keyboard messages (especially
     // the hotkey-capture buttons). RegisterHotKey remains the primary path there.
     DWORD foregroundProcess = 0;
-    if (const HWND foreground = GetForegroundWindow()) {
-        GetWindowThreadProcessId(foreground, &foregroundProcess);
-    }
+    const HWND foreground = GetForegroundWindow();
+    if (foreground) GetWindowThreadProcessId(foreground, &foregroundProcess);
     const auto* keyboard = reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
     const UINT virtualKey = keyboard->vkCode;
     if (virtualKey == VK_ESCAPE && instance_->suppressEscapeForFocusedWebView_.load() &&
-        foregroundProcess == GetCurrentProcessId() && !instance_->captureCallback_) {
+        foreground == instance_->window_ && !instance_->captureCallback_) {
         return 1;
     }
     if (foregroundProcess == GetCurrentProcessId()) {
@@ -285,7 +286,7 @@ LRESULT CALLBACK HotkeyManager::KeyboardHookProc(int code, WPARAM message, LPARA
     }
 
     const UINT modifiers = CurrentModifiers();
-    if (!instance_->FindKeyboardAction(virtualKey, modifiers)) {
+    if (!instance_->FindAction(virtualKey, modifiers, false)) {
         return CallNextHookEx(instance_->keyboardHook_, code, message, data);
     }
     instance_->keyboardDown_[virtualKey] = true;
@@ -341,7 +342,6 @@ DWORD HotkeyManager::RunRawInputThread() {
     rawInputWindow_.store(rawWindow);
     if (rawInputReadyEvent_) SetEvent(rawInputReadyEvent_);
     if (!rawWindow) {
-        if (rawWindow) DestroyWindow(rawWindow);
         rawInputWindow_.store(nullptr);
         return 1;
     }
@@ -376,52 +376,16 @@ void HotkeyManager::SetRawMouseRegistration(bool enabled) {
 }
 
 bool HotkeyManager::NeedsRawMouseInput() const {
-    if (captureCallback_ || !bindings_) return static_cast<bool>(captureCallback_);
-    for (size_t index = 0; index < kHotkeyCount; ++index) {
-        const HotkeyAction action = static_cast<HotkeyAction>(index);
-        const HotkeyBinding& binding = (*bindings_)[index];
-        if (binding.enabled && IsActionActive(action) && IsMouseKey(binding.virtualKey)) return true;
-    }
-    return false;
+    return captureCallback_ || std::any_of(active_.begin(), active_.end(),
+        [](const auto& item) { return item.Mouse(); });
 }
 
-bool HotkeyManager::IsActionActive(HotkeyAction action) const {
-    if (inputSuppressed_) return false;
-    if (!hidden_) return true;
-    if (action == HotkeyAction::ToggleHidden) return true;
-    return backgroundMediaHotkeys_ && IsMediaAction(action);
-}
-
-std::optional<HotkeyAction> HotkeyManager::FindById(int identifier) const {
-    if (!bindings_) return std::nullopt;
-    for (size_t index = 0; index < kHotkeyCount; ++index) {
-        if ((*bindings_)[index].id == identifier) return static_cast<HotkeyAction>(index);
-    }
-    return std::nullopt;
-}
-
-std::optional<HotkeyAction> HotkeyManager::FindMouseAction(UINT virtualKey, UINT modifiers) const {
-    if (!bindings_) return std::nullopt;
-    for (size_t index = 0; index < kHotkeyCount; ++index) {
-        const HotkeyAction action = static_cast<HotkeyAction>(index);
-        const HotkeyBinding& binding = (*bindings_)[index];
-        if (binding.enabled && IsActionActive(action) && binding.virtualKey == virtualKey &&
-            binding.modifiers == modifiers && IsMouseKey(virtualKey)) {
-            return action;
-        }
-    }
-    return std::nullopt;
-}
-
-std::optional<HotkeyAction> HotkeyManager::FindKeyboardAction(UINT virtualKey, UINT modifiers) const {
-    if (!bindings_) return std::nullopt;
-    for (size_t index = 0; index < kHotkeyCount; ++index) {
-        const HotkeyAction action = static_cast<HotkeyAction>(index);
-        const HotkeyBinding& binding = (*bindings_)[index];
-        if (binding.enabled && IsActionActive(action) && binding.virtualKey == virtualKey &&
-            binding.modifiers == modifiers && !IsMouseKey(virtualKey)) {
-            return action;
-        }
+std::optional<HotkeyAction> HotkeyManager::FindAction(UINT virtualKey, UINT modifiers,
+                                                      bool mouse) const {
+    for (size_t index = 0; index < active_.size(); ++index) {
+        const auto& item = active_[index];
+        if (item.id && item.key == virtualKey && item.modifiers == modifiers && item.Mouse() == mouse)
+            return static_cast<HotkeyAction>(index);
     }
     return std::nullopt;
 }
@@ -458,11 +422,8 @@ UINT HotkeyManager::CurrentModifiers() {
     if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) modifiers |= MOD_CONTROL;
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) modifiers |= MOD_SHIFT;
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) modifiers |= MOD_ALT;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) modifiers |= MOD_WIN;
     return modifiers;
-}
-
-bool HotkeyManager::IsMouseKey(UINT virtualKey) {
-    return virtualKey == VK_MBUTTON || virtualKey == VK_XBUTTON1 || virtualKey == VK_XBUTTON2;
 }
 
 std::optional<size_t> HotkeyManager::MouseStateIndex(UINT virtualKey) {

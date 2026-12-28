@@ -51,7 +51,7 @@
 
 ### ◉ 鼠标穿透与沉浸显示
 
-**圆形挖孔**让鼠标附近的区域透明并穿透点击；**整体透明／移入隐藏**适合保留完整网页画面又不遮挡操作。可调挖孔半径和刷新间隔。
+**圆形挖孔**让鼠标附近的区域透明并穿透点击；**整体透明（移入淡化）**可以分别设置平时和鼠标移入后的不透明度。移入默认完全隐藏。
 
 </td>
 </tr>
@@ -91,26 +91,24 @@
 
 ### 两种沉浸方式有什么区别？
 
-| | 圆形挖孔模式 | 整体透明／移入隐藏模式 |
+| | 圆形挖孔模式 | 整体透明（移入淡化） |
 | --- | --- | --- |
 | 显示 | 网页画面仍在，**鼠标周围形成透明圆孔** | 保留完整窗口画面，按设置控制透明度 |
-| 操作 | 圆孔区域穿透点击后方程序 | 鼠标移入小窗时自动隐藏，方便操作后方程序 |
-| 调整 | 挖孔半径、跟随刷新间隔（10–100ms，默认16ms） | 整体透明度 |
+| 操作 | 圆孔区域穿透点击后方程序 | 鼠标移入后按设置淡化，默认完全隐藏 |
+| 调整 | 挖孔半径、跟随刷新间隔（10–100 毫秒，默认 15 毫秒） | 平时不透明度、移入不透明度 |
 | 用途 | 需要边看边操作的文档、视频、游戏等 | 不希望小窗持续挡住操作的桌面多任务 |
 
 默认按 **`0`** 切换沉浸模式，按 **`9`** 隐藏或显示窗口。快捷键可自行修改。
 
-## v1.4.6 正式版更新
+## v1.5 正式版更新
 
-- **地址栏 Ctrl+A 全选修复：** 修复原生地址栏不能使用 `Ctrl+A` 全选网址的问题，同时避免可能出现的系统提示音。感谢 [Floatingcloud01](https://github.com/Floatingcloud01) 通过 [PR #27](https://github.com/azurplain/Mini-Window-Browser/pull/27) 提供修复。
-- **兼容旧设置：** 本次仅为快捷键体验修复，原有的窗口布局、场景预设、日志、浏览器数据和 v1.4.5 功能保持不变。
+- 优化设置页滚动和主窗口缩放，减少重复布局和重绘。窄窗口可从菜单访问标签、书签和设置。
+- 按 `0` 进入穿透时优先把焦点还给之前操作的窗口。保留圆形挖孔和原有快捷键，可自定义鼠标移入后的不透明度。
+- 新增 `Ctrl+L` 定位地址栏、`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Shift+T` 撤销上次关闭，支持 `Ctrl+Tab` 和 `Ctrl+Shift+Tab` 切换标签。
+- 从「设置 → 日志与诊断」打开日志、按需记录视频统计或复制诊断摘要。点击「赞赏」可查看支付宝和微信赞赏码。
+- 默认请求 WebView2 混合视觉宿主。运行日志分别记录请求、网页视图就绪状态及运行时版本。当前无法可靠确认运行时实际采用的宿主模式。
 
-## v1.4.5 主要功能回顾
-
-- **网页异常恢复：** 新标签导航不再主动隐藏共享 WebView2；支持右键手动重建网页视图，以及可调的响应检查等待（3–30 秒，默认 5 秒）。自动检查不是每隔几秒强制刷新。
-- **更顺畅的鼠标挖孔：** 刷新间隔可调（10–100ms，默认 16ms），修复部分不必要的重绘与文字布局遮挡。
-- **可追踪的运行日志：** `config.ini` 同级的 `logs/` 记录启动、导航、WebView2 异常与恢复事件；默认自动保留 7 天，可选 3 或 30 天，也可关闭自动清理。
-- **更便于使用：** 场景预设保存相关个性化设置，重写面向初次使用者的完整手册，发行包只附必要文件、许可证及三个空白快捷提示 TXT。
+感谢 [Floatingcloud01](https://github.com/Floatingcloud01) 在 [PR #27](https://github.com/azurplain/Mini-Window-Browser/pull/27) 中提供地址栏全选修复。
 
 详细记录请查看 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -118,12 +116,12 @@
 
 **系统要求：** Windows 10／11（推荐 x64），以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-1. 在 **[最新正式版](https://github.com/azurplain/Mini-Window-Browser/releases/latest)** 下载 `Mini-Window-Browser-v1.4.6-x64.zip`。
+1. 在 **[最新正式版](https://github.com/azurplain/Mini-Window-Browser/releases/latest)** 下载 `Mini-Window-Browser-v1.5-x64.zip`。
 2. 完整解压到可写目录，确保 `XiaoChuang.exe` 和 `WebView2Loader.dll` 位于同一文件夹。
-3. 双击 `XiaoChuang.exe`，按提示确认 Windows UAC。
+3. 双击 `XiaoChuang.exe`，默认以当前用户权限运行。
 4. 把小窗放到合适的位置，访问网页；按 `0` 体验鼠标穿透，或进入设置调整布局与快捷键。
 
-**为什么启动会弹出 UAC？** 当前版本请求管理员权限，以改善与同样提升权限的游戏、程序之间的全局快捷键兼容性。因此每次运行都可能显示 UAC 提示。请只从可信来源获取软件。
+如果目标程序以管理员权限运行，普通权限下的部分热键可能受限。请先检查按键冲突和输入保护设置。
 
 ### 默认快捷键
 
@@ -151,22 +149,23 @@
 
 - `config.ini`：保存窗口设置、书签、场景预设与标签信息。
 - `XiaoChuang.exe.WebView2/`：WebView2 用户数据目录，通常包含缓存、Cookie 与网站登录状态。
-- `logs/`：按 UTC 日期保存运行事件。点击“设置 → 打开日志文件夹”查看；日志**默认不记录**网址、搜索词、网页标题、输入内容、密码或 Cookie，也不会被小窗自动上传。
+- `logs/`：按 UTC 日期保存运行事件。点击“设置 → 日志与诊断 → 打开日志文件夹”查看；日志**默认不记录**网址、搜索词、网页标题、输入内容、密码或 Cookie，也不会被小窗自动上传。
 - 更换版本前请备份个人配置与 WebView2 数据；正式 ZIP 不包含任何开发者个人数据或测试缓存。
 
 ## 从源码构建
 
 项目使用 **C++20 / Win32 / Microsoft Edge WebView2**，采用原生 Windows 桌面架构。
 
-需要 Visual Studio 2022（安装“使用 C++ 的桌面开发”）、Windows 10/11 SDK，以及项目声明的 NuGet 依赖。
+请安装带 MSVC v145 和 Windows SDK 的 Visual Studio C++ 桌面开发工具，并在开发者终端中还原 NuGet 依赖。
 
 ```powershell
-git clone https://github.com/azurplain/Mini-Window-Browser.git
-cd Mini-Window-Browser
+git clone --branch 1.5 https://github.com/azurplain/Mini-Window-Browser.git
+Set-Location Mini-Window-Browser
+nuget restore .\packages.config -PackagesDirectory .\packages
 msbuild .\小窗.slnx /m /t:Rebuild /p:Configuration=Release /p:Platform=x64
 ```
 
-核心测试程序：`x64/Release/XiaoChuang.Tests.exe`。
+运行 `x64/Release/XiaoChuang.Tests.exe` 进行核心测试。宿主对照与离屏检查见[本地验证说明](tests/LOCAL_TESTING.md)。
 
 主要模块在 `src/` 中，包括 `Application`、`WindowModeController`、`HotkeyManager`、`InputGuard`、`MediaBridge`、`ConfigStore`、`LogStore` 与 `WebViewZoom`。
 
@@ -181,7 +180,7 @@ msbuild .\小窗.slnx /m /t:Rebuild /p:Configuration=Release /p:Platform=x64
 
 ## ❤️ 赞赏支持
 
-如果小窗浏览器对你有帮助，欢迎自愿赞赏，支持项目的后续维护与改进。**软件始终免费开源，赞赏完全自愿。**
+也可以在小窗的「设置 → 赞赏」查看以下两个码。**软件始终免费开源，赞赏完全自愿。**
 
 <table>
   <tr>

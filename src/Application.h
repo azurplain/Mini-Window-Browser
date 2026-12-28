@@ -1,22 +1,29 @@
 #pragma once
 
 #include "AppModel.h"
+#include "CoreLogic.h"
+#include "BrowserLayout.h"
 #include "ConfigStore.h"
 #include "HotkeyManager.h"
 #include "InputGuard.h"
 #include "LogStore.h"
 #include "ThemeManager.h"
+#include "SupportCodes.h"
 #include "WindowModeController.h"
 #include "WebViewZoom.h"
 
 #include <WebView2.h>
 #include <shellapi.h>
 #include <wil/com.h>
+#include <wil/result.h>
+#include "VisualHost.h"
 
 #include <array>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <span>
 #include <unordered_map>
 
 namespace xiaochuang {
@@ -38,6 +45,8 @@ private:
         Presets = 1009,
         Settings = 1010,
         Tabs = 1011,
+        More = 1012,
+        TabList = 1013,
 
         SettingsRadius = 2001,
         SettingsSnap = 2002,
@@ -64,6 +73,14 @@ private:
         SettingsBlankPageCheck = 2023,
         SettingsLogAutoClean = 2024,
         SettingsLogRetention = 2025,
+        SettingsHoverOpacity = 2026,
+        SettingsReadStats = 2027,
+        SettingsCopyStats = 2028,
+        SettingsSupport = 2029,
+        SettingsJumpBase = 2050,
+        SettingsJumpPanel = 2060,
+        SettingsClip = 2061,
+        SettingsSheet = 2062,
         SettingsHotkeyBase = 2100,
         SettingsHotkeyEnabledBase = 2200,
 
@@ -73,6 +90,9 @@ private:
         BookmarkSave = 3004,
         BookmarkOpen = 3005,
         BookmarkDelete = 3006,
+        BookmarkNew = 3007,
+        BookmarkSearch = 3008,
+        BookmarkCurrent = 3009,
 
         PresetList = 4001,
         PresetName = 4002,
@@ -81,6 +101,8 @@ private:
         PresetSaveName = 4005,
         PresetDelete = 4006,
         PresetReset = 4007,
+        PresetSearch = 4008,
+        PresetUpdate = 4009,
     };
 
     static constexpr UINT kTrayMessage = WM_APP + 60;
@@ -89,6 +111,10 @@ private:
     static constexpr UINT kShowExistingInstance = WM_APP + 63;
     static constexpr UINT kDeferredNewTabMessage = WM_APP + 67;
     static constexpr UINT kRecreateWebViewMessage = WM_APP + 68;
+    // +70 through +75 are reserved for the existing window smoke build.
+    static constexpr UINT kBrowserErrorMessage = WM_APP + 82;
+    static constexpr UINT kFullscreenChangedMessage = WM_APP + 83;
+    static constexpr UINT kApplyFullscreenFitMessage = WM_APP + 84;
 #ifdef XIAOCHUANG_SMOKE_TEST
     static constexpr UINT kSetWebTypingSmokeMessage = WM_APP + 64;
     static constexpr UINT kSetWebFullscreenSmokeMessage = WM_APP + 65;
@@ -103,9 +129,26 @@ private:
     static constexpr UINT_PTR kContentHealthTimerId = 4409;
     static constexpr UINT_PTR kHotkeyRegistrationRetryTimerId = 4407;
     static constexpr int kTrayIconId = 1;
+    static constexpr UINT_PTR kTrayRetryTimerId = 4410;
+    static constexpr UINT_PTR kStatsTimerId = 4411;
+    static constexpr UINT_PTR kSettingsScrollTimerId = 4412;
+    static constexpr UINT_PTR kLogFeedbackTimerId = 4413;
+    static constexpr UINT_PTR kReturnFocusTimer = 14801;
+    static_assert([] {
+        constexpr UINT_PTR timers[] = {kHotkeyHoldTimerId, kImmersionTimerId, kInputFallbackTimerId,
+            kSettingsSaveTimerId, kInputDebounceTimerId, kContentWaitTimerId, kHotkeyRegistrationRetryTimerId,
+            kContentProbeTimerId, kContentHealthTimerId, kTrayRetryTimerId, kStatsTimerId, kSettingsScrollTimerId,
+            kLogFeedbackTimerId, kReturnFocusTimer};
+        for (size_t i = 0; i < std::size(timers); ++i)
+            for (size_t j = i + 1; j < std::size(timers); ++j)
+                if (timers[i] == timers[j]) return false;
+        return true;
+    }(), "Timer IDs must be distinct");
 
     static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK SupportWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK SettingsSurfaceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK BookmarkWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK PresetWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK AddressProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -127,6 +170,8 @@ private:
     void UpdateDpi(UINT dpi);
     LRESULT HandleMainMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     void PaintMainWindow();
+    void PaintTabStrip(HWND window, HDC dc);
+    void DrawTabSlot(DRAWITEMSTRUCT item);
     void DrawOwnerItem(const DRAWITEMSTRUCT& item);
     LRESULT HitTest(LPARAM lParam) const;
     LRESULT ResizeHitTest(POINT clientPoint) const;
@@ -134,12 +179,33 @@ private:
     void InitializeWebView();
     void ConfigureWebViewEvents();
     void FinishInitialNavigation();
-    void ResizeWebView();
+    void ResizeWebView(const RECT* knownClient = nullptr);
+    void SyncWebViewVisibility();
+    void LogHostScale();
+    std::optional<bool> webViewVisible_;
+    BrowserBounds webViewBounds_;
+    ULONGLONG environmentStarted_ = 0;
     void ExecuteScript(const std::wstring& script);
     void ExecuteMediaAction(HotkeyAction action, HotkeyGesture gesture);
     void RequestMediaDiagnostics();
-    void HandleWebMessage(const std::wstring& message);
+    void LogRuntimeState();
+    void LogFeedback(const wchar_t* message);
+    void ShowLogMenu();
+    void SetVideoSnapshot(std::wstring value = {}, std::string_view fields = {},
+                          const wchar_t* feedback = nullptr);
+    void CopyStatusSummary();
+    bool hostConfigured_ = false;
+    RenderMode runtimeRenderMode_ = RenderMode::AutomaticGpu;
+    UINT64 statsSerial_ = 0;
+    OneShotDeadline statsDeadline_, logFeedbackDeadline_;
+    std::wstring videoSnapshot_;
+    void HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args, UINT64 frame);
+    void ObserveWebFrame(ICoreWebView2FrameCreatedEventArgs* args, UINT64 generation);
+    void QueueFullscreenUpdate();
     void HandleWebFullscreenChanged();
+    void ApplyPendingFullscreenFit();
+    bool fullscreenMessagePending_ = false;
+    std::optional<PendingVideoFit> pendingVideoFit_;
     void HandleProcessFailure(COREWEBVIEW2_PROCESS_FAILED_KIND kind);
     void RecreateWebView();
     void RequestWebViewRecovery();
@@ -155,6 +221,16 @@ private:
     void UpdateCurrentTabTitle(const std::wstring& title);
     void UpdateCurrentTabUrl(const std::wstring& url);
     void RebuildTabControl();
+    void SyncTabStrip();
+    void ShowTabList(HWND anchor, bool compact);
+    void SyncAddress(bool force);
+    void FocusAddress();
+    BrowserCommand BrowserShortcut(UINT key) const;
+    void RunBrowserCommand(BrowserCommand command);
+    void ReopenTabs();
+    LastClosedTabs lastClosed_;
+    void ReturnToPage();
+    void RefreshToolbarHints();
     void HandleTabMouseDown(LPARAM lParam);
     void ShowTabContextMenu(POINT screenPoint);
     std::wstring SuggestedTitleForUrl(const std::wstring& url) const;
@@ -165,12 +241,13 @@ private:
     void UpdateBookmarkStar();
     void ToggleCurrentBookmark();
     void ShowBookmarkMenu();
-    void NavigateTo(const std::wstring& url, bool concealUntilContent = false);
+    bool NavigateTo(const std::wstring& url, bool switchingTab = false, bool preserveDraft = false);
     void BeginContentWait();
     void EndContentWait();
     void ToggleHidden();
     void SetHidden(bool hidden);
     void ToggleImmersion();
+    ULONGLONG focusDeadline_ = 0;
     void TransferFocusAwayFromApplication();
     void MinimizeWindow();
     void RefreshHotkeys();
@@ -183,8 +260,18 @@ private:
     void RestoreFromUserAction();
 
     void ShowSettingsWindow();
-    void CreateSettingsControls(HWND window);
+    void ShowSupportWindow();
+    bool CreateSettingsControls(HWND owner);
+    void StopSettingsScroll();
+    void ReadWheelOptions();
+    void ScrollSettingsWheel(int delta);
+    void HandleSettingsScrollTick();
+    LRESULT PaintPopupSurface(HWND window, UINT message, WPARAM wParam);
     void ReadSettingsControls();
+    void LayoutSettings(int scroll, bool resize = false);
+    void RevealSetting(HWND control);
+    void UpdateSettingsFields();
+    void SelectSettingsSection(int section);
     void RefreshSettingsControls();
     void RefreshOpacityControls();
     void BeginHotkeyCapture(HotkeyAction action);
@@ -196,12 +283,16 @@ private:
     void ShowBookmarkWindow();
     void CreateBookmarkControls(HWND window);
     void RebuildBookmarkList();
+    void LayoutLibrary(HWND window, bool preset);
+    void NewBookmark(bool current);
+    void RefreshBookmarkActions();
     void LoadSelectedBookmark();
     LRESULT HandleBookmarkMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
     void ShowPresetWindow();
     void CreatePresetControls(HWND window);
     void RebuildPresetList();
+    void RefreshPresetActions();
     void LoadSelectedPreset();
     void AddCurrentPreset();
     void ApplySelectedPreset();
@@ -235,6 +326,22 @@ private:
     WNDPROC oldAddressProc_ = nullptr;
     HWND tabControl_ = nullptr;
     HWND goButton_ = nullptr;
+    HWND moreButton_ = nullptr;
+    HWND tabListButton_ = nullptr;
+    HWND hints_ = nullptr;
+    std::wstring tabHint_;
+    BrowserLayout layout_{};
+    int toolbarWidth_ = 0;
+    UINT toolbarDpi_ = 0;
+    int toolbarCount_ = 0;
+    int firstTab_ = 0;
+    int hotTabSlot_ = -1;
+    bool hotTabClose_ = false;
+    bool tabItemsDirty_ = true;
+    bool syncingTabs_ = false;
+    bool syncingAddress_ = false;
+    bool editingAddress_ = false;
+    bool composingAddress_ = false;
     HWND addTabButton_ = nullptr;
     HWND minimizeButton_ = nullptr;
     HWND maximizeButton_ = nullptr;
@@ -244,8 +351,12 @@ private:
     HWND presetButton_ = nullptr;
     HWND settingsButton_ = nullptr;
     HWND settingsWindow_ = nullptr;
+    HWND supportWindow_ = nullptr;
+    SupportCodes supportCodes_;
     HWND bookmarkWindow_ = nullptr;
     HWND presetWindow_ = nullptr;
+    HFONT FontForDpi(UINT dpi, bool heading = false) const;
+    mutable std::unordered_map<UINT, std::array<HFONT, 2>> fonts_;
     HFONT uiFont_ = nullptr;
     HFONT titleFont_ = nullptr;
     HICON largeIcon_ = nullptr;
@@ -256,12 +367,20 @@ private:
     int chromeHeight_ = 84;
     bool shuttingDown_ = false;
     bool webViewReady_ = false;
-    bool webTyping_ = false;
+    WebTypingState webTyping_;
+    UINT64 nextFrameId_ = 0;
     bool hotkeysStarted_ = false;
     bool inputGuardStarted_ = false;
     bool webViewRecoveryPending_ = false;
+#ifdef XC_VISUAL
+    VisualHost visualHost_;
+#endif
     UINT64 webViewGeneration_ = 0;
     bool trayIconAdded_ = false;
+    UINT taskbarCreated_ = 0;
+    int trayRetries_ = 0;
+    bool configError_ = false;
+    void RefreshWindowCaption();
     std::wstring webViewVersion_;
     std::wstring lastShownHotkeyErrorSignature_;
     std::wstring currentHotkeyErrorSignature_;
@@ -283,12 +402,14 @@ private:
     wil::com_ptr<ICoreWebView2Controller> webViewController_;
     wil::com_ptr<ICoreWebView2> webView_;
     WebViewZoom webZoom_;
+    EventRegistrationToken acceleratorToken_{};
     EventRegistrationToken navigationStartingToken_{};
     EventRegistrationToken navigationCompletedToken_{};
     EventRegistrationToken contentLoadingToken_{};
     EventRegistrationToken sourceChangedToken_{};
     EventRegistrationToken titleChangedToken_{};
     EventRegistrationToken webMessageToken_{};
+    EventRegistrationToken frameCreatedToken_{};
     EventRegistrationToken fullscreenToken_{};
     EventRegistrationToken newWindowToken_{};
     EventRegistrationToken windowCloseToken_{};
@@ -305,6 +426,10 @@ private:
         HWND opacityEdit = nullptr;
         HWND opacityLabel = nullptr;
         HWND opacityPercent = nullptr;
+        HWND fadeNote = nullptr;
+        HWND hoverLabel = nullptr;
+        HWND hoverEdit = nullptr;
+        HWND hoverPercent = nullptr;
         HWND autoPause = nullptr;
         HWND autoFitFullscreen = nullptr;
         HWND lockFullscreenAspect = nullptr;
@@ -321,8 +446,6 @@ private:
         HWND diagnostics = nullptr;
         HWND logAutoClean = nullptr;
         HWND logRetention = nullptr;
-        HWND about = nullptr;
-        HWND repository = nullptr;
         std::array<HWND, kHotkeyCount> hotkeys{};
         std::array<HWND, kHotkeyCount> hotkeyEnabled{};
     } settingsControls_;
@@ -336,11 +459,72 @@ private:
     bool contentProbePending_ = false;
     UINT64 contentProbeSerial_ = 0;
     ULONGLONG lastContentRecoveryTick_ = 0;
-    UINT64 waitingNavigationId_ = 0;
+    bool minimized_ = false;
+    NavigationTracker navigation_;
+    UINT_PTR tabRevision_ = 1;
+    std::deque<DeferredPageAction> pendingPageActions_;
+    struct BrowserError {
+        UINT64 generation;
+        std::wstring title;
+        std::wstring message;
+        HRESULT result;
+    };
+    std::deque<BrowserError> browserErrors_;
+    bool showingBrowserError_ = false;
+    void QueueBrowserError(const wchar_t* title, const wchar_t* message, HRESULT result = S_OK);
+    void ShowNextBrowserError();
+    void QueuePageAction(int closeIndex, std::wstring url = {});
+    OneShotDeadline waitDeadline_, healthDeadline_, probeDeadline_;
+    UINT64 fullscreenSerial_ = 0;
+    void CancelHealthCheck();
+    void ScheduleHealthCheck();
     ULONGLONG contentWaitStartedAt_ = 0;
-    int settingsScrollPosition_ = 0;
+    struct Placement {
+        HWND window = nullptr;
+        RECT before{}, after{};
+        bool optional = false;
+    };
+    static bool PositionChildren(std::span<const Placement> placements, bool force = false);
+    struct SettingsItem {
+        HWND control;
+        RECT bounds;
+        bool heading;
+        bool combo;
+        bool fadeOnly;
+        RECT placed;
+    };
+    SettingsGap fadeGap_;
+    SettingsViewport settingsView_;
+    SettingsScrollAnchor settingsAnchor_;
+    SettingsLayout settingsLayout_;
+    SettingsWheel settingsWheel_;
+    HWND settingsDropDown_ = nullptr;
+    UINT wheelLines_ = 3;
+    bool animateWheel_ = false;
+    HWND settingsClip_ = nullptr;
+    HWND settingsSheet_ = nullptr;
+    std::vector<SettingsItem> settingsItems_;
+    std::array<HWND, 5> settingsLinks_{};
+    std::array<int, 5> settingsSections_{};
+    HWND settingsPanel_ = nullptr;
+    int selectedSection_ = 0;
+    UINT settingsBaseDpi_ = 96;
+    UINT settingsLayoutDpi_ = 96;
+    int settingsBaseHeight_ = 0;
+    bool settingsLayoutBusy_ = false;
+    bool settingsSavePending_ = false;
+
+    struct LibraryPositions {
+        UINT dpi = 0;
+        LibraryLayout layout{};
+    };
 
     struct BookmarkControls {
+        LibraryPositions positions;
+        HWND search = nullptr;
+        HWND titleLabel = nullptr;
+        HWND urlLabel = nullptr;
+        HWND note = nullptr;
         HWND list = nullptr;
         HWND title = nullptr;
         HWND url = nullptr;
@@ -348,6 +532,10 @@ private:
     int selectedBookmark_ = -1;
 
     struct PresetControls {
+        LibraryPositions positions;
+        HWND search = nullptr;
+        HWND nameLabel = nullptr;
+        HWND note = nullptr;
         HWND list = nullptr;
         HWND name = nullptr;
     } presetControls_;

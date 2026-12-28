@@ -30,11 +30,16 @@
     <ClInclude Include="src\AppModel.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\Application.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\ConfigStore.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="src\IniFile.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\CoreLogic.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\Diagnostics.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="src\SupportCodes.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\HotkeyManager.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\InputGuard.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\MediaBridge.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="src\BrowserLayout.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="src\HoleShape.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="src\VisualHost.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\ThemeManager.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\WindowModeController.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="src\WebViewZoom.h"><Filter>头文件</Filter></ClInclude>
@@ -68,9 +73,12 @@
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="src\Application.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="src\PopupLayout.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\ConfigStore.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="src\IniFile.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\CoreLogic.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\Diagnostics.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="src\SupportCodes.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\HotkeyManager.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\InputGuard.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="src\MediaBridge.cpp"><Filter>源文件</Filter></ClCompile>

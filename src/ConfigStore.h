@@ -16,6 +16,7 @@ public:
 
 private:
     std::filesystem::path path_;
+    mutable bool loadFailed_ = false;
 };
 
 std::wstring NormalizeInputUrl(const std::wstring& input);

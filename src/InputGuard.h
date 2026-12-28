@@ -25,16 +25,21 @@ public:
 
     bool Start(HWND applicationWindow, StateCallback callback);
     void Stop();
+    void ObserveForeground(HWND window);
+    static bool EligibleForeground(HWND window, DWORD expectedPid = 0);
+    HWND PreviousForeground() const;
     void SetNativeEdit(HWND edit) noexcept { nativeEdit_ = edit; }
     void SetEnabled(bool enabled);
     void SetWebTyping(bool typing);
     bool Refresh();
-    void HandleAsyncResult(LPARAM resultPointer);
+    void HandleAsyncResult();
     bool ConsumePendingEvents();
     bool IsTyping() const noexcept { return typing_; }
     const std::wstring& StatusText() const noexcept { return statusText_; }
 
 private:
+    HWND previousForeground_ = nullptr;
+    DWORD previousPid_ = 0;
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND window,
                                       LONG objectId, LONG childId, DWORD threadId, DWORD time);
     struct WorkerState;
@@ -69,7 +74,9 @@ private:
     bool automationTyping_ = false;
     ULONGLONG automationCompletedAt_ = 0;
     ULONGLONG latestRequestSequence_ = 0;
+    HWND imeForeground_ = nullptr;
     ULONGLONG imeTrailingUntil_ = 0;
+    bool focusChanged_ = false;
     std::wstring statusText_ = L"UI Automation 尚未运行";
 };
 

@@ -83,6 +83,15 @@ public static class XcNative {
     public static extern IntPtr GetLastActivePopup(IntPtr h);
     [DllImport("user32.dll")]
     public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    public static IntPtr GetSetting(IntPtr owner, int id) {
+        // Newer versions keep native controls under viewport > sheet.
+        // Older builds have no viewport. Missing controls in either tree fail the test.
+        IntPtr clip = GetDlgItem(owner, 2061);
+        IntPtr parent = clip == IntPtr.Zero ? owner : GetDlgItem(clip, 2062);
+        IntPtr child = parent == IntPtr.Zero ? IntPtr.Zero : GetDlgItem(parent, id);
+        if (child == IntPtr.Zero) throw new InvalidOperationException("Missing setting " + id);
+        return child;
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder text, int count);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
@@ -371,9 +380,9 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     }
     $settings = [XcNative]::GetLastActivePopup($window)
-    $style = [XcNative]::GetDlgItem($settings, 2003)
-    $zoomToggle = [XcNative]::GetDlgItem($settings, 2020)
-    $zoomEdit = [XcNative]::GetDlgItem($settings, 2021)
+    $style = [XcNative]::GetSetting($settings, 2003)
+    $zoomToggle = [XcNative]::GetSetting($settings, 2020)
+    $zoomEdit = [XcNative]::GetSetting($settings, 2021)
     $results.ZoomDefaultsUnlocked = -not [XcNative]::IsWindowEnabled($zoomEdit)
     $zoomReady = Wait-Condition {
         [XcNative]::SendMessage($window, 0x8046, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt64() -gt 0
@@ -423,9 +432,9 @@ try {
         $unlockedZoomChanged
     $results.UnlockedZoomProbe = "zoom=$([XcNative]::SendMessage($window, 0x8046, [UIntPtr]::Zero, [IntPtr]::Zero)) controls=$([XcNative]::SendMessage($window, 0x8047, [UIntPtr]::Zero, [IntPtr]::Zero)) visible=$([XcNative]::IsWindowVisible($window)) enabled=$([XcNative]::IsWindowEnabled($window)) foreground=$([XcNative]::GetForegroundWindow()) main=$window"
     [void][XcNative]::SendMessage($window, 0x111, [UIntPtr]1010, [IntPtr]::Zero)
-    $opacity = [XcNative]::GetDlgItem($settings, 2004)
-    $autoFit = [XcNative]::GetDlgItem($settings, 2017)
-    $lockAspect = [XcNative]::GetDlgItem($settings, 2019)
+    $opacity = [XcNative]::GetSetting($settings, 2004)
+    $autoFit = [XcNative]::GetSetting($settings, 2017)
+    $lockAspect = [XcNative]::GetSetting($settings, 2019)
     $lockInitiallyDisabled = -not [XcNative]::IsWindowEnabled($lockAspect)
     [void][XcNative]::SendMessage($autoFit, 0x00f1, [UIntPtr]1, [IntPtr]::Zero)
     [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2017, $autoFit)
@@ -439,7 +448,7 @@ try {
     $lockDisabledAgain = Wait-Condition { -not [XcNative]::IsWindowEnabled($lockAspect) }
     $results.FullscreenAspectLockOption = $lockInitiallyDisabled -and $lockEnabled -and
         $lockSaved -and $lockDisabledAgain
-    $nextEnabled = [XcNative]::GetDlgItem($settings, 2205)
+    $nextEnabled = [XcNative]::GetSetting($settings, 2205)
     [void][XcNative]::SendMessage($nextEnabled, 0x00f1, [UIntPtr]0, [IntPtr]::Zero)
     [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2205, $nextEnabled)
     $disabledReleased = Wait-Condition { Test-HotkeyAvailable 56 }
@@ -469,7 +478,7 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     })
     $settings = [XcNative]::GetLastActivePopup($window)
-    $themeCombo = [XcNative]::GetDlgItem($settings, 2013)
+    $themeCombo = [XcNative]::GetSetting($settings, 2013)
     $minimizeControl = [XcNative]::GetDlgItem($window, 1004)
     [void][XcNative]::SendMessage($themeCombo, 0x14e, [UIntPtr]2, [IntPtr]::Zero)
     $themeChangedDark = [UIntPtr]((1 -shl 16) -bor 2013)
@@ -587,7 +596,7 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     })
     $settings = [XcNative]::GetLastActivePopup($window)
-    $hideBinding = [XcNative]::GetDlgItem($settings, 2106)
+    $hideBinding = [XcNative]::GetSetting($settings, 2106)
     [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2106, $hideBinding)
     Start-Sleep -Milliseconds 100
     $captureSent = Send-XButton 1
@@ -632,7 +641,7 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     })
     $settings = [XcNative]::GetLastActivePopup($window)
-    $hideBinding = [XcNative]::GetDlgItem($settings, 2106)
+    $hideBinding = [XcNative]::GetSetting($settings, 2106)
     [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2106, $hideBinding)
     Start-Sleep -Milliseconds 100
     $captureSent2 = Send-XButton 2
@@ -741,7 +750,7 @@ try {
         $popup -ne [IntPtr]::Zero -and $popup -ne $window -and [XcNative]::IsWindowVisible($popup)
     })
     $settings = [XcNative]::GetLastActivePopup($window)
-    $autoFit = [XcNative]::GetDlgItem($settings, 2017)
+    $autoFit = [XcNative]::GetSetting($settings, 2017)
     [void][XcNative]::SendMessage($autoFit, 0x00f1, [UIntPtr]1, [IntPtr]::Zero)
     [void][XcNative]::SendMessage($settings, 0x111, [UIntPtr]2017, $autoFit)
     [void][XcNative]::PostMessage($settings, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)

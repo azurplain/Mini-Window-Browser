@@ -1,6 +1,10 @@
 #include "../src/AppModel.h"
+#include "../src/BrowserLayout.h"
 #include "../src/ConfigStore.h"
 #include "../src/CoreLogic.h"
+#include "../src/HoleShape.h"
+#include "../src/HotkeyManager.h"
+#pragma comment(lib, "gdi32.lib")
 #include "../src/Diagnostics.h"
 #include "../src/LogStore.h"
 #include "../src/MediaBridge.h"
@@ -23,10 +27,704 @@ void Check(bool condition, const wchar_t* name) {
     if (condition) {
         std::cout << "[PASS " << checks << "]\n";
     } else {
-        std::cout << "[FAIL " << checks << "]\n";
+        const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, nullptr, 0, nullptr, nullptr);
+        std::string description(length > 0 ? length : 1, '\0');
+        if (length) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1,
+                                        description.data(), length, nullptr, nullptr);
+        std::cout << "[FAIL " << checks << "] " << description.c_str() << '\n';
         OutputDebugStringW(name);
         ++failures;
     }
+}
+
+void TestNavigationInput() {
+    using namespace xiaochuang;
+    Check(NormalizeInputUrl(L"\t\u3000HTTPS://Example.org/Page \n") == L"HTTPS://Example.org/Page",
+          L"去掉复制链接首尾的全角和半角空白");
+    Check(NormalizeInputUrl(L"中文 \U0001F642") ==
+          L"https://www.bing.com/search?q=%E4%B8%AD%E6%96%87%20%F0%9F%99%82", L"搜索支持完整 UTF-16 代理对");
+    Check(NormalizeInputUrl(L"a & b+?%") == L"https://www.bing.com/search?q=a%20%26%20b%2B%3F%25",
+          L"搜索中的特殊参数单独编码");
+    Check(NormalizeInputUrl(LR"("D:\Test Files\对照页 #1%.html")") ==
+          L"file:///D:/Test%20Files/%E5%AF%B9%E7%85%A7%E9%A1%B5%20%231%25.html",
+          L"资源管理器复制的带引号路径按本地文件打开，保留中文井号和百分号");
+    Check(NormalizeInputUrl(L"C:/clips/60 fps.mp4") == L"file:///C:/clips/60%20fps.mp4" &&
+          NormalizeInputUrl(L"file:///D:/Test%20Files/a.html") == L"file:///D:/Test%20Files/a.html",
+          L"本地盘符兼容正斜杠，已有文件网址不重复转义");
+    Check(!IsSupportedWebNavigationUrl(NormalizeInputUrl(LR"(\\server\share\a.html)")) &&
+          !IsSupportedWebNavigationUrl(NormalizeInputUrl(LR"(\\?\C:\private\a.html)")) &&
+          !IsSupportedWebNavigationUrl(NormalizeInputUrl(LR"("C:\one.html" "C:\two.html")")),
+          L"共享路径、设备路径和多文件粘贴不会被送去搜索或自动打开");
+    Check(NormalizeInputUrl(L"about:blank ") == L"about:blank" &&
+          NormalizeInputUrl(L"example.org:8080/p") == L"https://example.org:8080/p", L"空白页与常见网页");
+    Check(NormalizeInputUrl(L"localhost:8080/Hi") == L"http://localhost:8080/Hi" &&
+          NormalizeInputUrl(L"[::1]:1234") == L"http://[::1]:1234" &&
+          NormalizeInputUrl(L"127.0.0.1/test") == L"http://127.0.0.1/test", L"本机回环地址不交给搜索");
+    Check(NormalizeInputUrl(L"https://localhost:8800") == L"https://localhost:8800" &&
+          NormalizeInputUrl(L"localhost.example.org") == L"https://localhost.example.org", L"不改写显式协议和远程域名");
+    Check(NormalizeInputUrl(L"example.org/go?next=https://other.org/X") ==
+          L"https://example.org/go?next=https://other.org/X", L"查询参数里的网址不被当作外层协议");
+    Check(NormalizeInputUrl(L"localhost:8080/play?source=https://example.org/a") ==
+          L"http://localhost:8080/play?source=https://example.org/a", L"本机页面带嵌套网址时仍按本机访问");
+    Check(NormalizeInputUrl(L"127.0.0.1:9000/video/My Clip.mp4") ==
+          L"http://127.0.0.1:9000/video/My%20Clip.mp4", L"本机路径带空格不送到搜索引擎");
+    Check(NormalizeInputUrl(L"example.org 关于视频").starts_with(L"https://www.bing.com/search?q=") &&
+          NormalizeInputUrl(L"example.org/My File?q=a b") == L"https://example.org/My%20File?q=a%20b",
+          L"区分搜索短语和带空格的网页路径");
+    Check(!IsSupportedWebNavigationUrl(L"https://") && !IsSupportedWebNavigationUrl(L"http://?x=1") &&
+          !IsSupportedWebNavigationUrl(L"https://bad host/a") && !IsSupportedWebNavigationUrl(L"https://a\nb/") &&
+          IsSupportedWebNavigationUrl(L"file:///C:/My Folder/测试.html") &&
+          IsSupportedWebNavigationUrl(L"HTTPS://[::1]:123/a b"), L"无主机或换行地址不替换当前页，保留文件与本机链接");
+    Check(NormalizeComparableUrl(L"HTTPS://ExAmple.Org/") == NormalizeComparableUrl(L"https://example.org") &&
+          NormalizeComparableUrl(L"http://A/?a=B") == L"http://a?a=B", L"书签忽略域名大小写及根路径斜杠");
+    Check(NormalizeComparableUrl(L"https://A/Ab?Code=Ab#X/") == L"https://a/Ab?Code=Ab#X/" &&
+          NormalizeComparableUrl(L"https://A/a/") != NormalizeComparableUrl(L"https://a/a"),
+          L"书签保留路径参数片段和末尾斜杠差异");
+    Check(NormalizeComparableUrl(L"HTTPS://User:AB@HOST/Path") == L"https://User:AB@host/Path",
+          L"比较网址时不变更用户信息大小写");
+}
+
+void TestBrowserLayout() {
+    using namespace xiaochuang;
+    bool toolbar = true, drag = true, tabs = true, close = true, layoutStable = true;
+    for (UINT dpi : {96u, 108u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 384u}) {
+        const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
+        for (int width = px(160); width <= px(1280); ++width) {
+            for (int count : {1, 2, 3, 5, 8, 20, 100}) {
+                auto b = CalculateBrowserLayout(width, dpi, count);
+                toolbar &= b.address.left > 0 && b.address.left < b.address.right &&
+                           b.address.right < b.addressFrame.right && b.addressFrame.right < b.go.left &&
+                           b.go.right < (b.compact ? b.more.left : b.star.left) &&
+                           (b.compact ? b.more.right : b.settings.right) <= width - px(kResizeBorderDip);
+                toolbar &= b.compact ? (IsRectEmpty(&b.settings) && !IsRectEmpty(&b.more)) :
+                    (IsRectEmpty(&b.more) && b.star.right < b.bookmarks.left &&
+                     b.bookmarks.right < b.presets.left && b.presets.right < b.settings.left);
+                const int stop = IsRectEmpty(&b.list) ? b.add.left : b.list.left;
+                drag &= stop - b.tabs.right >= px(34) && b.add.right == b.minimize.left &&
+                        b.minimize.right == b.maximize.left && b.maximize.right == b.close.left && b.close.right == width;
+                tabs &= b.slots <= count && (b.slots == count || b.compact || !IsRectEmpty(&b.list)) &&
+                        (b.slots == 0 || (b.itemWidth >= px(50) && b.slots * b.itemWidth < b.tabs.right - b.tabs.left));
+                if (b.slots == 0) continue;
+                const int index = count / 2;
+                const int first = FirstVisibleTab(count, index, b.slots, count);
+                layoutStable &= first >= 0 && first + b.slots <= count && first <= index &&
+                                index < first + b.slots && FirstVisibleTab(count, index, b.slots, first) == first;
+                auto parts = CalculateTabParts({0, 0, b.itemWidth, b.itemHeight}, dpi, true);
+                const POINT center{(parts.close.left + parts.close.right) / 2, b.itemHeight / 2};
+                close &= parts.title.left < parts.title.right && parts.title.right <= parts.close.left &&
+                         parts.close.right <= b.itemWidth && PtInRect(&parts.close, center);
+            }
+        }
+    }
+    Check(toolbar, L"多种缩放和窗口宽度下地址栏、按钮互不覆盖");
+    Check(drag, L"窄窗口保留标题栏可拖动区和窗口按钮");
+    Check(tabs, L"标签溢出时仍保留列表或更多菜单");
+    Check(close, L"标签的关闭热区与标题区互不重叠");
+    Check(layoutStable, L"切换与缩放后当前标签可见且不会重复滚动");
+    Check(CalculateBrowserLayout(599, 120, 5).compact && !CalculateBrowserLayout(600, 120, 5).compact,
+          L"125% 缩放下正确选择紧凑工具栏");
+    Check(FirstVisibleTab(100, 99, 4, 0) == 96 && FirstVisibleTab(5, 0, 4, 1) == 0 &&
+          FirstVisibleTab(5, 4, 0, 1) == 0, L"标签首尾和极窄窗口");
+}
+
+void TestClientResize() {
+    using namespace xiaochuang;
+    bool empty = true, narrow = true, full = true, content = true, solid = true;
+    int steps = 0;
+    for (const UINT dpi : {96u, 108u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 384u}) {
+        const auto px = [dpi](int v) { return MulDiv(v, dpi, 96); };
+        const int height = px(32) + px(36);
+        for (int width = px(160); width <= px(1280); ++width) {
+            ++steps;
+            const auto before = CalculateBrowserLayout(width - 1, dpi, 9);
+            const auto next = CalculateBrowserLayout(width, dpi, 9);
+            const auto same = BrowserFrameDamage(next, next, dpi, dpi, width);
+            const auto damage = BrowserFrameDamage(before, next, dpi, dpi, width);
+            const auto init = BrowserFrameDamage({}, next, 0, dpi, width);
+            const auto scale = BrowserFrameDamage(before, next, dpi + 1, dpi, width);
+            const RECT entire{0, 0, width, height};
+            empty &= IsRectEmpty(&same) != FALSE;
+            full &= EqualRect(&init, &entire) && EqualRect(&scale, &entire);
+            if (before.compact != next.compact) full &= EqualRect(&damage, &entire) != FALSE;
+            else if (next.addressFrame.right != before.addressFrame.right) {
+                narrow &= damage.left <= before.addressFrame.right - px(8) &&
+                          damage.right == next.addressFrame.right &&
+                          damage.right - damage.left <= px(13) + 1 &&
+                          damage.top == next.addressFrame.top && damage.bottom == next.addressFrame.bottom;
+            }
+
+            const int border = px(kResizeBorderDip);
+            const RECT client{0, 0, width, px(720)};
+            const auto page = BrowserContentBounds(client, false, border, height);
+            const auto maximized = BrowserContentBounds(client, false, 0, height);
+            const auto immersive = BrowserContentBounds(client, true, border, height);
+            content &= page.left == border && page.top == height && page.right == width - border &&
+                       page.bottom == client.bottom - border && maximized.left == 0 &&
+                       maximized.right == width && maximized.top == height &&
+                       maximized.bottom == client.bottom && EqualRect(&immersive, &client);
+        }
+        for (int n = 0; n <= height; ++n) {
+            const auto page = BrowserContentBounds({0, 0, n, n}, false, px(7), height);
+            solid &= page.left >= 0 && page.left <= page.right && page.right <= n &&
+                     page.top <= page.bottom && page.bottom <= n && IsRectEmpty(&page);
+        }
+    }
+    Check(empty, L"仅高度变化不请求重画工具栏");
+    Check(narrow, L"逐像素缩放只补画地址栏移动端的圆角及抗锯齿边");
+    Check(full, L"首帧、跨缩放比例和紧凑布局切换完整更新工具栏");
+    Check(content, L"网页立即匹配目标窗口模式，保留普通窗口拖动边缘");
+    Check(solid, L"瞬时极小尺寸不会产生反向或超出客户区的网页区域");
+    const auto compact = CalculateBrowserLayout(479, 96, 12);
+    const auto wide = CalculateBrowserLayout(480, 96, 12);
+    constexpr UINT base = SWP_NOACTIVATE | SWP_NOZORDER;
+    constexpr UINT hide = base | SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOMOVE;
+    Check(PlacementFlags(wide.settings, compact.settings, true) == hide &&
+          PlacementFlags(compact.more, wide.more, true) == hide &&
+          PlacementFlags(wide.list, compact.list, true) == hide,
+          L"收起的工具栏按钮原地隐藏，不移至左上角遮挡标签");
+    Check(PlacementFlags(compact.settings, wide.settings, true) == (base | SWP_SHOWWINDOW) &&
+          PlacementFlags(wide.more, compact.more, true) == (base | SWP_SHOWWINDOW) &&
+          PlacementFlags(wide.list, wide.list, true, true) == (base | SWP_SHOWWINDOW),
+          L"展开工具栏或退出沉浸时在定位的同一批操作中显示按钮");
+    const RECT slider{180, 400, 505, 430};
+    Check(PlacementFlags(slider, {}, true) == hide &&
+          PlacementFlags({}, slider, true) == (base | SWP_SHOWWINDOW) &&
+          PlacementFlags({}, {}, true, true) == hide &&
+          (PlacementFlags(slider, {}) & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) == 0,
+          L"仅显式指定的可折叠控件随空区域隐藏，恢复后可以重新定位");
+    std::cout << "toolbar_resize steps=" << steps << std::endl;
+}
+
+void TestBrowserBounds() {
+    using namespace xiaochuang;
+    const RECT a{7, 68, 607, 390}, b{7, 68, 630, 410}, c{7, 68, 735, 420};
+    BrowserBounds bounds;
+    std::vector<LONG> sent;
+    const auto save = [&](const RECT& r) { sent.push_back(r.right); return true; };
+    bounds.Update({}, save);
+    bounds.Update(a, save);
+    bounds.Update(a, save);
+    Check(sent == std::vector<LONG>{607}, L"网页空区域和相同尺寸不会重复提交");
+
+    sent.clear();
+    bounds.Update(b, [&](const RECT& r) {
+        save(r);
+        if (EqualRect(&r, &b)) {
+            bounds.Update({7, 68, 660, 410}, save);
+            bounds.Update(c, save);
+        }
+        return true;
+    });
+    bounds.Update(c, save);
+    Check(sent == std::vector<LONG>{630, 735}, L"更新尺寸时的嵌套缩放按最后一次请求收尾");
+
+    sent.clear();
+    bounds.Update(a, [&](const RECT& r) {
+        save(r);
+        if (sent.size() == 1) bounds.Update(c, save);
+        return true;
+    });
+    Check(sent == std::vector<LONG>{607, 735}, L"快速拉回原宽度也会提交，不能与上一次缓存混淆");
+
+    sent.clear();
+    bounds.Update(a, [&](const RECT& r) {
+        save(r);
+        if (sent.size() == 1) {
+            bounds.Update(b, save);
+            bounds.Reset();
+            bounds.Update(a, save);
+        }
+        return true;
+    });
+    bounds.Update(a, save);
+    Check(sent == std::vector<LONG>{607, 607}, L"更换网页控制器时清空旧队列，新控制器即使相同尺寸也需更新");
+
+    sent.clear();
+    bounds.Update(b, [&](const RECT& r) {
+        save(r);
+        if (sent.size() < 4) bounds.Update(b, save);
+        return false;
+    });
+    bounds.Update(b, save);
+    bounds.Update(b, save);
+    Check(sent == std::vector<LONG>{630, 630}, L"尺寸请求失败不原地循环，下次布局仍能重试");
+}
+
+void TestSettingsViewport() {
+    using namespace xiaochuang;
+    SettingsGap fade{540, 608, true};
+    Check(fade.Position(530) == 530 && fade.Position(550) == 540 &&
+          fade.Position(608) == 540 && fade.Position(1000) == 932,
+          L"圆孔模式下折叠透明度控件空行，后面的分区同步上移");
+    fade.folded = false;
+    Check(fade.Position(540) == 540 && fade.Position(608) == 608 && fade.Position(1000) == 1000,
+          L"切回整体透明后恢复原始坐标，无累积偏移");
+    SettingsViewport viewport{500, 50, 1500, 0};
+    Check(viewport.Page() == 450 && viewport.Clamp(-1) == 0 && viewport.Clamp(2000) == 1050,
+          L"设置页扣除固定导航区后可以滚动到底部");
+    Check(viewport.Reveal(430, 475, 10) == 35, L"键盘焦点自动露出视口外的输入框");
+    viewport.scroll = 400;
+    Check(viewport.Reveal(415, 450, 10) == 400 && viewport.Reveal(380, 402, 10) == 370,
+          L"已显示的设置项保持不动，上方控件滚动到可见位置");
+    for (int i = 0; i < 8; ++i) viewport.scroll = viewport.Wheel(-15, 75);
+    Check(viewport.scroll == 475 && viewport.wheelRemainder == 0, L"高精度触控板增量不丢失且不放大");
+    viewport.height = 2000;
+    Check(viewport.Clamp(viewport.scroll) == 0 && viewport.Wheel(-120, 75) == 0,
+          L"窗口扩大后不再残留无效滚动位置");
+    Check(ParseSettingNumber(L"  012  ", 42) == 12 && ParseSettingNumber(L"-8", 0) == -8,
+          L"数字框兼容前后空格和旧版十进制输入");
+    Check(ParseSettingNumber(L"100ms", 42) == 42 && ParseSettingNumber(L"", 42) == 42 &&
+          ParseSettingNumber(L"99999999999999", 42) == 42, L"数字框拒绝混杂输入、空值和溢出");
+}
+
+void TestSettingsScrolling() {
+    using namespace xiaochuang;
+    SettingsViewport view{500, 50, 1800, 400};
+    SettingsWheel wheel;
+    view.scroll = wheel.Request(view, -120, 72, true, 100);
+    Check(wheel.active && view.scroll > 400 && view.scroll < 472 && wheel.target == 472,
+          L"普通滚轮立即移动并按系统行数确定终点");
+    bool monotonic = true;
+    for (auto now : {106, 119, 134, 162, 191, 196}) {
+        const int pos = wheel.Tick(view.scroll, now);
+        monotonic &= pos >= view.scroll && pos <= 472;
+        view.scroll = pos;
+    }
+    Check(monotonic && !wheel.active && view.scroll == 472, L"滚动没有回跳、越界或到终点后的多余帧");
+    for (int n = 0; n < 4; ++n) view.scroll = wheel.Request(view, -120, 72, true, 200 + n * 8);
+    Check(wheel.active && wheel.target == 760, L"连续滚轮合并到同一终点，不丢步");
+    const int beforeReverse = view.scroll;
+    view.scroll = wheel.Request(view, 120, 72, true, 243);
+    Check(view.scroll < beforeReverse && wheel.target == beforeReverse - 72,
+          L"反向滚动从屏幕当前位置起步，不再追赶旧目标");
+    const int expected = wheel.target;
+    view.scroll = wheel.Tick(view.scroll, 1200);
+    Check(!wheel.active && view.scroll == expected, L"计时消息延迟只跳到目标，不补画过期帧");
+    view.scroll = wheel.Request(view, 120, 72, false, 1201);
+    Check(view.scroll == expected - 72 && !wheel.active, L"系统关闭动画时不启动滚动计时");
+    view.scroll = 100;
+    for (int i = 0; i < 24; ++i) view.scroll = wheel.Request(view, -5, 77, true, 1300 + i);
+    Check(!wheel.active && view.scroll == 177 && view.wheelRemainder == 0, L"高精度设备直接滚动，保留不足一像素的增量");
+    view.scroll = wheel.Request(view, -120, 72, true, 1400);
+    wheel.Cancel();
+    view.scroll = 510;
+    Check(wheel.Tick(view.scroll, 1550) == 510, L"跳转分组、拖动滑块或关闭后丢弃旧计时消息");
+    view.scroll = wheel.Request(view, -120, view.Page(), false, 1600);
+    Check(!wheel.active && view.scroll == 960 && wheel.Request(view, -120, 0, true, 1610) == 960,
+          L"整页滚动和系统禁用滚动选项保留");
+    view.scroll = 1348;
+    view.scroll = wheel.Request(view, -120, 72, true, 1700);
+    Check(wheel.Tick(view.scroll, 1810) == view.Clamp(view.content) && !wheel.active,
+          L"底部截断时动画及时结束");
+
+    view.scroll = 0;
+    view.Wheel(+1, 80);
+    Check(view.wheelRemainder == 0 && view.Wheel(-2, 80) == 1,
+          L"顶部的小幅反向滚动不会抵消下一次向下的触控板增量");
+    view.scroll = view.Clamp(view.content);
+    view.Wheel(-1, 80);
+    Check(view.wheelRemainder == 0 && view.Wheel(2, 80) == view.scroll - 1,
+          L"底部不累积向下的滚动余量");
+
+    SettingsScrollAnchor anchor;
+    const int end = view.Clamp(view.content);
+    anchor.Resolve(view, 96, end, false);
+    view.height -= 100;
+    Check(anchor.Resolve(view, 96, end, true) == end + 100, L"位于最后一行时缩短窗口仍能看到底部");
+    anchor.Resolve(view, 96, 420, false);
+    view.height = view.content + 100;
+    const int fit = anchor.Resolve(view, 96, 420, true);
+    view.height = 500;
+    Check(fit == 0 && anchor.Resolve(view, 96, fit, true) == 420,
+          L"临时放大至无需滚动后还原，保留此前的阅读位置");
+    anchor.Resolve(view, 120, 200, false);
+    Check(anchor.Resolve(view, 240, 200, true) == 400, L"手动滚动或跳转分组后使用新位置换算 DPI");
+
+    int trips = 0, oldError = 0, newError = 0;
+    for (const UINT monitor : {96u, 120u, 144u, 168u, 192u, 240u}) {
+        const auto low = SettingsDpi(MulDiv(505, monitor, 96), monitor);
+        for (int position = 0; position < static_cast<int>(monitor) * 10; ++position) {
+            SettingsViewport v{MulDiv(510, monitor, 96), 0, MulDiv(1800, monitor, 96)};
+            int before = position;
+            int after = anchor.Resolve(v, monitor, position, false);
+            UINT last = monitor;
+            const auto step = [&](UINT dpi) {
+                v.header = MulDiv(50, dpi, 96);
+                v.content = MulDiv(1800, dpi, 96);
+                before = v.Clamp(MulDiv(before, dpi, last));
+                after = anchor.Resolve(v, dpi, after, true);
+                last = dpi;
+            };
+            for (UINT dpi = monitor; dpi > low; --dpi) step(dpi - 1);
+            for (UINT dpi = low; dpi < monitor; ++dpi) step(dpi + 1);
+            oldError = std::max(oldError, std::abs(before - position));
+            newError = std::max(newError, std::abs(after - position));
+            ++trips;
+        }
+    }
+    std::cout << "settings_scale_roundtrips=" << trips << " max_drift_px_before=" << oldError
+              << " after=" << newError << std::endl;
+    Check(oldError > 0 && newError == 0, L"反复缩窄再拉宽设置窗口不累积位置取整误差");
+
+    bool geometry = true, smooth = true, resize = true, folded = true;
+    int steps = 0, sheetMoves = 0, controlLayouts = 0;
+    for (const UINT monitor : {96u, 120u, 144u, 168u, 192u, 240u}) {
+        const auto px = [monitor](int dip) { return MulDiv(dip, monitor, 96); };
+        for (const int width : {px(505), px(690), px(940)}) {
+            const auto dpi = SettingsDpi(width, monitor);
+            const auto s = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
+            SettingsViewport v{px(512), s(50), s(1550)};
+            auto old = CalculateSettingsLayout(width, v, dpi, false);
+            const int bottom = v.Clamp(v.content);
+            for (int i = 1; i <= 320; ++i) {
+                v.scroll = MulDiv(i, bottom, 320);
+                const auto next = old.Scrolled(v);
+                const auto fresh = CalculateSettingsLayout(width, v, dpi, false);
+                geometry &= EqualRect(&next.sheet, &fresh.sheet) != FALSE;
+                ++steps;
+                if (old.NeedsControlLayout(next)) ++controlLayouts;
+                if (!EqualRect(&old.sheet, &next.sheet)) ++sheetMoves;
+                geometry &= next.sheet.top == -v.scroll && next.sheet.bottom >= v.Page() &&
+                            next.viewport.top == next.header.bottom && next.viewport.bottom == v.height &&
+                            next.sheet.left >= 0 && next.links.back().right <= width;
+                smooth &= EqualRect(&next.header, &old.header) && EqualRect(&next.viewport, &old.viewport) &&
+                    (PlacementFlags(old.sheet, next.sheet) & SWP_NOSIZE) != 0;
+                for (size_t j = 0; j < old.links.size(); ++j)
+                    smooth &= EqualRect(&old.links[j], &next.links[j]) != FALSE;
+                old = next;
+            }
+            geometry &= old.sheet.bottom == v.Page();
+            ++v.height;
+            v.scroll = v.Clamp(v.scroll);
+            const auto taller = CalculateSettingsLayout(width, v, dpi, false);
+            resize &= !old.NeedsControlLayout(taller) && taller.sheet.bottom == v.Page() &&
+                      (PlacementFlags(old.viewport, taller.viewport) & SWP_NOMOVE) != 0;
+            const SettingsGap gap{512, 584, true};
+            const RECT base{120, 720, 420, 750};
+            const auto r = SettingsControlBounds(base, gap, 96, dpi, false);
+            const auto combo = SettingsControlBounds(base, gap, 96, dpi, true);
+            folded &= taller.NeedsControlLayout(CalculateSettingsLayout(width, v, dpi, true)) &&
+                      r.top == s(648) && r.bottom - r.top == s(30) && combo.bottom - combo.top == s(220);
+        }
+    }
+    Check(geometry && smooth && sheetMoves == steps && !controlLayouts, L"每步只移动设置内容，导航、裁剪区与各行坐标不变");
+    Check(resize && folded, L"只改高度不重排控件，折叠和缩放仍按原始行定位");
+    std::cout << "settings_scrolling steps=" << steps << " sheet_moves=" << sheetMoves
+              << " row_layouts=" << controlLayouts << std::endl;
+}
+
+void TestTabCommands() {
+    using namespace xiaochuang;
+    auto keys = DefaultHotkeys();
+    Check(LocalBrowserCommand(VK_TAB, MOD_CONTROL, keys) == BrowserCommand::Next &&
+          LocalBrowserCommand(VK_TAB, MOD_CONTROL | MOD_SHIFT, keys) == BrowserCommand::Previous &&
+          LocalBrowserCommand('T', MOD_CONTROL, keys) == BrowserCommand::NewTab &&
+          LocalBrowserCommand('T', MOD_CONTROL | MOD_SHIFT, keys) == BrowserCommand::Reopen &&
+          LocalBrowserCommand('W', MOD_CONTROL, keys) == BrowserCommand::CloseTab &&
+          LocalBrowserCommand('L', MOD_CONTROL, keys) == BrowserCommand::Address, L"本地标签快捷键映射");
+    keys[0].modifiers = MOD_CONTROL;
+    keys[0].virtualKey = 'W';
+    Check(LocalBrowserCommand('W', MOD_CONTROL, keys) == BrowserCommand::None &&
+          LocalBrowserCommand('W', MOD_CONTROL | MOD_ALT, keys) == BrowserCommand::None &&
+          LocalBrowserCommand('T', MOD_SHIFT, keys) == BrowserCommand::None, L"不占用自定义快捷键或 AltGr");
+    keys[0].enabled = false;
+    Check(LocalBrowserCommand('W', MOD_CONTROL, keys) == BrowserCommand::CloseTab, L"禁用的全局热键不遮挡本地命令");
+    const std::vector<TabData> original = {{L"A", L"a"}, {L"B", L"b"}, {L"C", L"c"}};
+    LastClosedTabs undo;
+    auto tabs = original;
+    undo.Capture(tabs, 1, 1, -1, L"home");
+    tabs.erase(tabs.begin() + 1);
+    Check(undo.Restore(tabs, 1) == 1 && tabs.size() == 3 && tabs[1].url == L"b" &&
+          undo.entries.empty(), L"误关闭标签后按原顺序恢复");
+    Check(undo.Restore(tabs, 2) == 2 && tabs.size() == 3, L"不重复撤销同一关闭操作");
+    undo.Capture(tabs, 1, -1, 1, L"home");
+    tabs = {{L"B2", L"new"}};
+    Check(undo.Restore(tabs, 0) == 1 && tabs.size() == 3 && tabs[1].url == L"new" &&
+          tabs[0].url == L"a" && tabs[2].url == L"c", L"恢复其他标签时不更改保留下来的页面");
+    undo.Capture(tabs, 2, -1, -1, L"home");
+    tabs = {{L"主页", L"home"}};
+    Check(undo.Restore(tabs, 0) == 2 && tabs.size() == 3 && tabs[2].title == L"C", L"批量恢复保留活动标签并去除占位主页");
+    undo.Capture(tabs, 0, -1, -1, L"home");
+    tabs = {{L"后来打开", L"other"}};
+    Check(undo.Restore(tabs, 0) == 0 && tabs.size() == 4 && tabs[3].url == L"other", L"撤销不会丢失后来打开的页面");
+}
+
+void TestLibrary() {
+    using namespace xiaochuang;
+    Check(MatchesLibraryFilter(L"收藏 ABCD", L"aBc") && MatchesLibraryFilter(L"收藏 ABCD", L"收藏") &&
+          !MatchesLibraryFilter(L"ABC", L"X") && MatchesLibraryFilter(L"ABC", L""), L"书签和场景支持中文和忽略大小写搜索");
+    Check(SelectionAfterRemoval(4, 0) == 3 && SelectionAfterRemoval(4, 4) == -1 &&
+          SelectionAfterRemoval(4, 8) == 4 && SelectionAfterRemoval(-1, 0) == -1, L"星标移除书签后编辑目标同步更新");
+    bool valid = true;
+    for (const UINT dpi : {96u, 120u, 144u, 192u, 240u, 288u}) {
+        auto px = [dpi](int n) { return MulDiv(n, dpi, 96); };
+        for (int w = 500; w <= 1440; w += 10) {
+            for (const bool preset : {false, true}) {
+                for (int h : {380, 420, 640, 860}) {
+                    const auto view = CalculateLibraryLayout(px(w), px(h), dpi, preset);
+                    valid &= view.search.bottom < view.list.top && view.list.right < view.title.left &&
+                             view.titleLabel.bottom < view.title.top && view.note.bottom <= px(h) &&
+                             view.note.top < view.note.bottom && view.actions[4].bottom < view.note.top;
+                    if (!preset) valid &= view.title.bottom < view.urlLabel.top && view.urlLabel.bottom < view.url.top;
+                    for (int i = 0; i < (preset ? 6 : 5); ++i) {
+                        const RECT& r = view.actions[i];
+                        valid &= r.left > view.list.right && r.right <= px(w) && r.right - r.left >= px(112);
+                        valid &= r.top > (preset ? view.title.bottom : view.url.bottom);
+                        if (i > 1) valid &= r.top > view.actions[i - 2].bottom;
+                        if (i % 2) valid &= r.left > view.actions[i - 1].right;
+                    }
+                }
+            }
+        }
+    }
+    Check(valid, L"书签、场景布局在不同缩放与尺寸下不遮挡编辑框和操作按钮");
+}
+
+void TestIniTransaction() {
+    using namespace xiaochuang;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / (L"Xc-Ini-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(root)) { Check(false, L"建立独立配置测试目录"); return; }
+    const auto path = root / L"config.ini";
+    const auto read = [&] {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const auto write = [&](const std::string& data) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    };
+    ConfigStore store(path);
+    AppState state;
+    const RECT normal{-1700, 40, -640, 700};
+    state.tabs = {{L"中文与 \U0001F642", L"https://example.org/" + std::wstring(8192, L'x')},
+                  {L"\"双引号\"", L"https://example.org/?a=b&b=+"}};
+    state.bookmarks = {{L"标题\r\n[Settings]\r\nHoleRadius=2", L"https://example.org/b"},
+                       {L"首尾带空格 ", L"https://example.org/c"}};
+    state.settings.holeRadius = 777;
+    state.currentTabIndex = 1;
+    Check(store.Save(state, normal, true) && read().starts_with("\xff\xfe"), L"新配置使用兼容 Win32 的 UTF-16LE BOM");
+    AppState out;
+    Check(store.Load(out) && out.tabs.size() == 2 && out.tabs[0].url == state.tabs[0].url &&
+          out.tabs[0].title == state.tabs[0].title && out.tabs[1].title == state.tabs[1].title,
+          L"长网址、补充字符和引号完整往返");
+    Check(out.settings.holeRadius == 777 && out.bookmarks.size() == 2 &&
+          out.bookmarks[0].title.find_first_of(L"\r\n") == std::wstring::npos &&
+          out.bookmarks[1].title == state.bookmarks[1].title, L"标题中的换行不会生成额外配置项");
+    Check(EqualRect(&normal, &out.session.normalRect) && out.session.maximized && out.currentTabIndex == 1,
+          L"负坐标及活动标签往返");
+    wchar_t compatible[128]{};
+    GetPrivateProfileStringW(L"Session", L"TabTitle0", L"", compatible,
+                             static_cast<DWORD>(std::size(compatible)), path.c_str());
+    Check(compatible == state.tabs[0].title, L"旧版 Windows INI 读取接口能识别新配置");
+    const auto stamp = fs::last_write_time(path);
+    Check(store.Save(state, normal, true) && fs::last_write_time(path) == stamp, L"配置未变化时避免重复写盘");
+    const auto old = read();
+    HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    state.settings.holeRadius = 100;
+    const bool blocked = lock != INVALID_HANDLE_VALUE && !store.Save(state, normal, true);
+    if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+    Check(blocked && read() == old && std::distance(fs::directory_iterator(root), fs::directory_iterator{}) == 1,
+          L"替换失败保留完整旧配置并清理本次事务文件");
+    const std::string utf8 = "; 本地注释\n[settings]\nholeRadius=328\nUnknown=留存\n[Extra]\nvalue=1\n";
+    for (const auto& bom : {std::string("\xef\xbb\xbf"), std::string()}) {
+        write(bom + utf8);
+        Check(store.Load(out) && out.settings.holeRadius == 328 &&
+              store.Save(out, normal, false), L"UTF-8 旧配置支持大小写不同的节和键");
+        const auto bytes = read();
+        Check(bytes.starts_with(bom + "; 本地注释\n") && bytes.find('\r') == std::string::npos &&
+              bytes.find("Unknown=留存") != std::string::npos && bytes.find("[Extra]\nvalue=1") != std::string::npos,
+              L"原有 BOM、LF 换行、注释和自定义键保留");
+    }
+    write("[Session]\r\nTabCount=3\r\nTabUrl2=removed\r\n[Bookmarks]\r\nCount=2\r\nUrl1=removed\r\n"
+          "[Presets]\r\nCount=0\r\nP8_Tab0Url=removed\r\n[Settings]\r\nHomeUrl=about:blank\r\n");
+    AppState empty;
+    empty.tabs = {{L"Blank", L"about:blank"}};
+    Check(store.Save(empty, normal, false) && read().find("removed") == std::string::npos,
+          L"删除旧标签、书签与预设后原地址不留在配置中");
+    Check(store.Save(state, normal, false) && store.Load(out) && out.tabs.size() == 2 &&
+          out.tabs[0].title == state.tabs[0].title, L"旧配置遇到本机 ANSI 无法表示的文字不损坏");
+    write("[Presets]\r\nCount=1\r\nP0_Name=OK\r\nP0_FutureSetting=123\r\n"
+          "P0_Tab3_Url=removed\r\nP0_Tab3_Title=removed\r\nP1_Name=removed\r\n");
+    Check(store.Load(out) && store.Save(out, normal, false) &&
+          read().find("P0_FutureSetting=123") != std::string::npos && read().find("removed") == std::string::npos,
+          L"保留当前预设的未知设置并清除已删除标签的数据");
+    if (GetACP() == 936) {
+        const std::string text("\xd6\xd0\xce\xc4", 4);
+        write("[Session]\r\nTabCount=1\r\nTabTitle0=" + text + "\r\nTabUrl0=about:blank\r\n");
+        Check(store.Load(out) && out.tabs.front().title == L"中文" && store.Save(out, normal, false) &&
+              read().find(text) != std::string::npos, L"保留旧版简体中文代码页配置");
+        out.tabs[0].title += L"\U0001F642";
+        Check(store.Save(out, normal, false) && read().starts_with("\xff\xfe") && store.Load(out) &&
+              out.tabs.front().title == L"中文\U0001F642", L"旧版代码页无法表示新字符时无损转为 UTF-16");
+    }
+    AppState large;
+    for (int i = 0; i < 1005; ++i) {
+        const auto url = L"https://example.org/" + std::to_wstring(i);
+        large.bookmarks.push_back({L"书签", url});
+        if (i < 103) large.tabs.push_back({L"标签", url});
+        if (i < 202) {
+            auto& preset = large.presets.emplace_back();
+            preset.name = L"场景" + std::to_wstring(i);
+        }
+    }
+    large.currentTabIndex = 102;
+    large.presets.back().tabs = large.tabs;
+    large.presets.back().activeTab = 101;
+    Check(store.Save(large, normal, false) && store.Load(out) &&
+          out.tabs.size() == 103 && out.tabs.back().url == large.tabs.back().url && out.currentTabIndex == 102,
+          L"恢复超过 100 页的会话及活动标签");
+    Check(out.bookmarks.size() == 1005 && out.bookmarks.back().url == large.bookmarks.back().url,
+          L"超过 1000 条书签不会在重启后被截断");
+    Check(out.presets.size() == 202 && out.presets.back().tabs.size() == 103 &&
+          out.presets.back().activeTab == 101 && out.presets.back().tabs.back().url == large.tabs.back().url,
+          L"超过 200 个预设及其超过 100 条的标签完整保留");
+    const std::string huge = "[Session]\nTabCount=2147483647\nTabUrl0=about:blank\n";
+    write(huge);
+    Check(!store.Load(out) && out.tabs.size() == 1 && !store.Save(state, normal, false) && read() == huge,
+          L"异常集合计数不会成批生成默认项或覆盖原件");
+    const auto protectedLoad = [&](const std::string& broken) {
+        write(broken);
+        const bool loaded = store.Load(out);
+        const bool saved = store.Save(out, normal, false);
+        return !loaded && !saved && read() == broken;
+    };
+    Check(protectedLoad("[Session]\nTabCount=2147483648\nTabUrl0=https://example.org/0\n"),
+          L"标签数量超过整数范围时不清空原会话");
+    Check(protectedLoad("[Bookmarks]\nCount=2?\nUrl0=https://example.org/b\n") &&
+          protectedLoad("[Bookmarks]\nUrl0=https://example.org/b\n"),
+          L"书签计数损坏或缺失时保护原始书签");
+    Check(protectedLoad("[Presets]\nCount=-1\nP0_Name=test\n"),
+          L"预设计数为负数时不移除原预设");
+    Check(protectedLoad("[Presets]\nCount=1\nP0_Name=test\nP0_TabCount=\nP0_Tab0_Url=about:blank\n"),
+          L"预设内的标签计数损坏时不擦除已保存的网址");
+    write("[Session]\nTabCount=1\nTabUrl0=about:blank\n");
+    Check(store.Load(out) && store.Save(out, normal, false), L"修复配置并重新读取后允许正常保存");
+    const std::string invalid("\xff\xfe\x01", 3);
+    write(invalid);
+    Check(!store.Load(out) && !store.Save(state, normal, false) && read() == invalid,
+          L"损坏的 UTF-16 输入不会被新设置覆盖");
+    fs::remove(path);
+    fs::remove(root);
+}
+
+void TestAsyncGuards() {
+    using namespace xiaochuang;
+    WebTypingState input;
+    Check(input.Update(0, true) && input.Update(1, true) && input.Update(0, false),
+          L"主页面失焦不清除刚获得焦点的嵌入输入框");
+    Check(input.Update(2, true) && input.Update(1, false) && !input.Update(2, false),
+          L"输入框切换后仅当前框架能结束保护");
+    Check(input.Update(3, true) && input.Update(0, true) && input.Update(3, false),
+          L"销毁旧框架不影响新主页面输入框");
+    input.Reset();
+    Check(!input.Update(3, false) && !input.owner, L"导航重置输入归属");
+    OneShotDeadline timer;
+    timer.Arm(100, 2000);
+    timer.Arm(500, 2000);
+    Check(!timer.Consume(2100), L"旧定时消息不触发新探测超时");
+    Check(timer.Consume(2500) && !timer.Consume(2501), L"定时器只生效一次");
+    timer.Arm(3000, 2000);
+    timer.Cancel();
+    Check(!timer.Consume(9000), L"隐藏后取消的探测不产生重建");
+    NavigationTracker nav;
+    nav.Started(21);
+    nav.Requested();
+    Check(!nav.Accepts(21), L"等待新导航时忽略旧页面完成事件");
+    nav.Started(22);
+    Check(nav.Accepts(22) && !nav.Accepts(21), L"内容加载后仍识别过期的完成事件");
+    nav.Started(22);
+    Check(nav.Accepts(22), L"重定向保留相同导航标识");
+    nav.Requested(L"https://a");
+    nav.Requested(L"https://b");
+    Check(!nav.Started(23, false, L"https://a") && !nav.Accepts(23) && !nav.ReadyForPageEvents(),
+          L"快速切换后迟到的旧导航开始事件不能冒用新标签");
+    Check(nav.Started(24, false, L"https://b") && !nav.Started(23, true) &&
+          nav.Started(24, true) && nav.Accepts(24), L"仅接受当前导航的重定向");
+    Check(!nav.Committed(23) && !nav.ReadyForPageEvents() && nav.Committed(24) && nav.ReadyForPageEvents(),
+          L"旧内容事件不能提前解除页面保护");
+    const DeferredPageAction delayed{42, nav.revision, 7, 2, {}};
+    Check(delayed.Current(42, nav, 7) && !delayed.Current(41, nav, 7) && !delayed.Current(42, nav, 8),
+          L"重建视图或删除标签后旧消息失效");
+    nav.Requested(L"https://b#section");
+    Check(!nav.SameDocument(L"https://a#section") && nav.SameDocument(L"https://b#section") &&
+          nav.ReadyForPageEvents() && nav.current == 24, L"同页锚点无需等待下一次导航开始");
+    Check(!delayed.Current(42, nav, 7), L"切页后丢弃旧页面的关闭和新窗口请求");
+    nav.Requested(L"https://c");
+    Check(!nav.Started(24, true) && !nav.Accepts(24), L"等待新地址时拒绝上页的重定向");
+    nav.ClearPending();
+    Check(nav.ReadyForPageEvents(), L"导航提交失败时恢复页面事件处理");
+    Check(!IsCurrentFullscreenFit(5, 6, true, true), L"重新全屏后忽略旧比例");
+    Check(!IsCurrentFullscreenFit(6, 6, false, true), L"退出全屏后忽略比例");
+    Check(!IsCurrentFullscreenFit(6, 6, true, false), L"关闭适配后忽略迟到结果");
+    Check(IsCurrentFullscreenFit(6, 6, true, true), L"当前全屏适配请求有效");
+    const PendingVideoFit fit{16, 9.0 / 16.0};
+    using Action = PendingVideoFit::Action;
+    for (auto mode : {WindowMode::Hidden, WindowMode::ImmersionHole, WindowMode::ImmersionAutoHide, WindowMode::Maximized})
+        Check(fit.Next(16, true, true, mode, false, false) == Action::Wait, L"临时模式不提前修改视频尺寸");
+    Check(fit.Next(16, true, true, WindowMode::Normal, true, false) == Action::Wait &&
+          fit.Next(16, true, true, WindowMode::Normal, false, false) == Action::Apply,
+          L"最小化时等待，恢复普通窗口后才可调整尺寸");
+    Check(fit.Next(16, true, true, WindowMode::Normal, false, true) == Action::Ignore &&
+          fit.Next(17, true, true, WindowMode::Normal, false, false) == Action::Ignore &&
+          fit.Next(16, false, true, WindowMode::Hidden, false, false) == Action::Ignore &&
+          fit.Next(16, true, false, WindowMode::Maximized, false, false) == Action::Ignore,
+          L"忽略拖动、切页、退出视频及关闭适配后的过期结果");
+}
+
+void TestHoleShape() {
+    xiaochuang::HoleShape shape;
+    const RECT bounds{0, 0, 938, 507};
+    Check(!shape.Cut(bounds, POINT{}, 0), L"零半径不生成圆孔");
+    bool equal = true;
+    for (int i = 0; i < 2048; ++i) {
+        const POINT p{(i * 71) % 1200 - 130, (i * 37) % 750 - 115};
+        const int radius = i < 1024 ? 120 : i < 2000 ? 400 : i % 7 + 1;
+        HRGN actual = shape.Cut(bounds, p, radius);
+        HRGN expected = CreateRectRgnIndirect(&bounds);
+        HRGN mask = CreateEllipticRgn(p.x-radius, p.y-radius, p.x+radius, p.y+radius);
+        equal = equal && actual && expected && mask &&
+            CombineRgn(expected, expected, mask, RGN_DIFF) != ERROR && EqualRgn(actual, expected);
+        if (actual) DeleteObject(actual);
+        if (expected) DeleteObject(expected);
+        if (mask) DeleteObject(mask);
+        if (i % 257 == 0) shape.Reset();
+    }
+    Check(equal, L"复用椭圆在移动、边缘、重置和半径变化下与逐帧创建一致");
+
+    using namespace xiaochuang;
+    const RECT small{0, 0, 320, 180};
+    size_t full = 0, outside = 0, partial = 0, changes = 0, positions = 0;
+    bool matches = true;
+    for (int r : {1, 10, 60, 120, 190, 240, 400, 700}) {
+        auto applied = HoleCoverage::Outside;
+        for (int x = -200; x <= 520; x += 4) {
+            for (const int y : {-120, -2, 0, 90, 180, 182, 300}) {
+                const POINT point{x, y};
+                const auto next = ClassifyHole(small, point, r);
+                ++positions;
+                if (HoleNeedsUpdate(applied, next)) ++changes;
+                applied = next;
+                HRGN reference = shape.Cut(small, point, r);
+                RECT box{};
+                const int kind = reference ? GetRgnBox(reference, &box) : ERROR;
+                if (kind == ERROR) matches = false;
+                if (next == HoleCoverage::Full) { ++full; matches &= kind == NULLREGION; }
+                else if (next == HoleCoverage::Outside) {
+                    ++outside;
+                    matches &= kind == SIMPLEREGION && EqualRect(&box, &small);
+                } else ++partial;
+                if (reference) DeleteObject(reference);
+            }
+        }
+    }
+    Check(matches && full && outside && partial, L"快速判断全部与真实 GDI 裁剪结果匹配");
+    Check(changes < positions && !HoleNeedsUpdate(HoleCoverage::Full, HoleCoverage::Full) &&
+          HoleNeedsUpdate(HoleCoverage::Full, HoleCoverage::Partial), L"重复的空区域不再提交，进入边缘后恢复逐点跟随");
+    std::cout << "hole_positions=" << positions << " full=" << full << " outside=" << outside
+              << " partial=" << partial << " requested_changes=" << changes << std::endl;
 }
 
 void TestConfigMigration() {
@@ -35,6 +733,9 @@ void TestConfigMigration() {
     const std::filesystem::path path = std::filesystem::path(tempDirectory) /
         (L"XiaoChuang-CoreTests-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
     DeleteFileW(path.c_str());
+    xiaochuang::AppState fresh;
+    xiaochuang::ConfigStore(path).Load(fresh);
+    Check(fresh.settings.holeRefreshMs == 15, L"首次启动挖孔刷新默认15ms");
     WritePrivateProfileStringW(L"Settings", L"HoleRadius", L"-20", path.c_str());
     WritePrivateProfileStringW(L"Settings", L"SnapThreshold", L"999", path.c_str());
     WritePrivateProfileStringW(L"Settings", L"HoldPlaybackRate", L"8", path.c_str());
@@ -78,6 +779,8 @@ void TestConfigMigration() {
     reloaded.settings.maximizedTopDragEnabled = true;
     reloaded.settings.fixedWebZoomEnabled = true;
     reloaded.settings.fixedWebZoomPercent = 135;
+    Check(reloaded.settings.hoverOpacityPercent == 0, L"旧配置移入时仍完全隐藏");
+    reloaded.settings.hoverOpacityPercent = 25;
     reloaded.settings.holeRefreshMs = 33;
     reloaded.settings.autoCleanLogs = false;
     reloaded.settings.logRetentionDays = 30;
@@ -91,6 +794,7 @@ void TestConfigMigration() {
           L"网页全屏自动适配与比例锁定配置往返一致");
     Check(dragSettingReloaded.settings.fixedWebZoomEnabled &&
           dragSettingReloaded.settings.fixedWebZoomPercent == 135, L"固定网页缩放配置往返一致");
+    Check(dragSettingReloaded.settings.hoverOpacityPercent == 25, L"移入淡化设置往返");
     Check(dragSettingReloaded.settings.holeRefreshMs == 33, L"挖孔刷新间隔配置往返一致");
     Check(!dragSettingReloaded.settings.autoCleanLogs &&
           dragSettingReloaded.settings.logRetentionDays == 30,
@@ -168,6 +872,7 @@ void TestConfigMigration() {
     preset.maximizedTopDragEnabled = true;
     preset.fixedWebZoomEnabled = true;
     preset.fixedWebZoomPercent = 80;
+    preset.hoverOpacityPercent = 35;
     preset.holeRefreshMs = 48;
     preset.blankPageCheckSeconds = 15;
     preset.hotkeys[xiaochuang::HotkeyIndex(xiaochuang::HotkeyAction::Next)].enabled = false;
@@ -189,6 +894,7 @@ void TestConfigMigration() {
           L"预设保存逐项快捷键启用状态");
     Check(presetReloaded.presets[0].fixedWebZoomEnabled &&
           presetReloaded.presets[0].fixedWebZoomPercent == 80, L"预设独立保存网页缩放");
+    Check(presetReloaded.presets[0].hoverOpacityPercent == 35, L"预设独立保存移入淡化");
     Check(presetReloaded.presets[0].holeRefreshMs == 48, L"预设独立保存挖孔刷新间隔");
     Check(presetReloaded.presets[0].blankPageCheckSeconds == 15,
           L"预设独立保存白屏检测等待秒数");
@@ -215,6 +921,7 @@ void TestConfigMigration() {
           L"旧版预设热键不继承当前全局停用状态");
     Check(!legacyPresetState.presets[0].fixedWebZoomEnabled &&
           legacyPresetState.presets[0].fixedWebZoomPercent == 100, L"旧版预设缩放默认兼容");
+    Check(legacyPresetState.presets[0].hoverOpacityPercent == 0, L"旧预设移入仍隐藏");
     Check(legacyPresetState.presets[0].holeRefreshMs == 16, L"旧版预设挖孔刷新默认兼容");
     Check(legacyPresetState.presets[0].blankPageCheckSeconds == 5,
           L"旧版预设白屏检测等待默认5秒");
@@ -223,9 +930,42 @@ void TestConfigMigration() {
 
 void TestWindowTransitions() {
     using namespace xiaochuang;
+    Check(PresentWindow(WindowMode::ImmersionAutoHide, 65, true, 20).alpha == 51, L"移入淡化至20%");
+    Check(PresentWindow(WindowMode::ImmersionAutoHide, 30, true, 85).alpha == 77, L"移入不会增亮");
+    Check(PresentWindow(WindowMode::ImmersionAutoHide, 65, false, 20).alpha == 166, L"移出恢复原不透明度");
+    Check(PresentWindow(WindowMode::ImmersionHole, 65, true, 20).alpha == 255, L"圆孔不受淡化设置影响");
+    constexpr auto normal = PresentWindow(WindowMode::Normal, 0, true);
+    Check(normal.chrome && !normal.clickThrough && normal.alpha == 255, L"普通窗口不分层");
+    constexpr auto hole = PresentWindow(WindowMode::ImmersionHole, 50, true);
+    Check(!hole.chrome && hole.clickThrough && hole.alpha == 255, L"圆孔不叠加透明度");
+    Check(PresentWindow(WindowMode::ImmersionAutoHide, 50, false).alpha == 128 &&
+          PresentWindow(WindowMode::ImmersionAutoHide, 65, true).alpha == 0 &&
+          PresentWindow(WindowMode::ImmersionAutoHide, 110, false).alpha == 255 &&
+          PresentWindow(WindowMode::ImmersionAutoHide, -5, false).alpha == 0, L"移入隐藏与透明度边界");
+    WindowGeometry geometry;
+    const RECT start{10, 10, 550, 660}, fit{10, 20, 550, 400}, moved{5, 20, 545, 400};
+    geometry.Fit(start, fit);
+    geometry.Observe(fit);
+    Check(EqualRect(&geometry.normal, &start) && EqualRect(&geometry.DisplayRect(), &fit),
+          L"后台保存不会把视频适配尺寸替换为普通位置");
+    geometry.Fit(fit, moved);
+    geometry.video.reset();
+    Check(EqualRect(&geometry.DisplayRect(), &start), L"连续调整视频比例后仍恢复原始尺寸");
+    geometry.Fit(start, fit);
+    geometry.Observe(moved, true);
+    Check(!geometry.video && EqualRect(&geometry.normal, &moved), L"视频时主动拖动优先保留用户位置");
     WindowStateSnapshot state;
     state = ReduceWindowState(state, WindowEvent::ToggleMaximize, ImmersionStyle::Hole);
     Check(state.visibleMode == WindowMode::Maximized, L"普通窗口进入无缝最大化");
+    for (auto style : {ImmersionStyle::AutoHide, ImmersionStyle::Hole}) {
+        state = ReduceWindowState(state, WindowEvent::ToggleImmersion, style);
+        state = ReduceWindowState(state, WindowEvent::Hide, style);
+        Check(state.hidden && state.Immersive() && state.RestoreMaximized(),
+              L"沉浸并隐藏时保存正确的无缝最大化状态");
+        state = ReduceWindowState(state, WindowEvent::Show, style);
+        state = ReduceWindowState(state, WindowEvent::ToggleImmersion, style);
+        Check(!state.hidden && state.visibleMode == WindowMode::Maximized, L"退出沉浸后恢复无缝最大化");
+    }
     state = ReduceWindowState(state, WindowEvent::ToggleMaximize, ImmersionStyle::Hole);
     Check(state.visibleMode == WindowMode::Normal, L"无缝最大化恢复");
     state = ReduceWindowState(state, WindowEvent::ToggleImmersion, ImmersionStyle::AutoHide);
@@ -234,6 +974,57 @@ void TestWindowTransitions() {
     Check(state.hidden, L"沉浸状态可原子隐藏");
     state = ReduceWindowState(state, WindowEvent::Show, ImmersionStyle::AutoHide);
     Check(!state.hidden && state.visibleMode == WindowMode::ImmersionAutoHide, L"显示后恢复可见模式");
+}
+
+void TestHotkeyChanges() {
+    using namespace xiaochuang;
+    auto bindings = DefaultHotkeys();
+    ActiveHotkeys active{};
+    std::vector<int> calls;
+    int conflict = 0;
+    const auto apply = [&](bool hidden = false, bool background = false, bool typing = false) {
+        calls.clear();
+        UpdateHotkeyRegistrations(active, RequestedHotkeys(bindings, hidden, background, typing),
+            [&](int id) { calls.push_back(-id); },
+            [&](size_t, const ActiveHotkey& key) {
+                calls.push_back(key.id);
+                return key.id != conflict;
+            });
+    };
+    apply();
+    Check(calls.size() == kHotkeyCount, L"默认注册全部键盘快捷键");
+    apply();
+    Check(calls.empty(), L"相同状态不重复注销和注册热键");
+    apply(true, true);
+    Check(calls == std::vector<int>{-101} && active.back().id, L"后台媒体保留播放和恢复快捷键");
+    apply(true);
+    Check(calls.size() == kHotkeyCount - 2 && active.back().id == 107, L"默认隐藏只保留恢复");
+    apply(true, true, true);
+    Check(calls == std::vector<int>{-107} && active == ActiveHotkeys{}, L"输入保护暂停全部快捷键");
+    conflict = 104;
+    apply();
+    Check(!active[3].id && active[2].id, L"注册失败的键不由键盘钩子拦截");
+    apply();
+    Check(calls == std::vector<int>{104}, L"只重试失败的键");
+    conflict = 0;
+    apply();
+    Check(calls == std::vector<int>{104} && active[3].id, L"冲突解除后重新注册");
+    std::swap(bindings[2].virtualKey, bindings[3].virtualKey);
+    apply();
+    Check(calls == std::vector<int>{-103, -104, 103, 104}, L"互换键位先释放两个旧键");
+    Check(!active[2].MatchesMessage(103, MAKELPARAM(0, '5')) &&
+          active[2].MatchesMessage(103, MAKELPARAM(0, '6')), L"忽略改键前排队的旧消息");
+    bindings[2].virtualKey = VK_XBUTTON1;
+    apply();
+    Check(calls == std::vector<int>{-103} && active[2].Mouse() &&
+          !active[2].MatchesMessage(103, 0), L"侧键不注册为键盘热键");
+    bindings[2].enabled = false;
+    bindings[3].modifiers = MOD_WIN;
+    apply();
+    Check(calls == std::vector<int>{-104, 104} && !active[2].id &&
+          !active[3].MatchesMessage(104, MAKELPARAM(0, '5')) &&
+          active[3].MatchesMessage(104, MAKELPARAM(MOD_WIN, '5')) &&
+          HotkeyDisplayText(bindings[3]).starts_with(L"Win + "), L"Win 组合键和数字键独立匹配");
 }
 
 void TestHoldGestures() {
@@ -250,6 +1041,15 @@ void TestHoldGestures() {
 
 void TestInputAndMediaSelection() {
     using namespace xiaochuang;
+    Check(IsImeClassName(L"MSCTFIME UI") && IsImeClassName(L"IME") &&
+          IsImeClassName(L"CiceroUIWndFrame") && IsImeClassName(L"CandidateWindow"),
+          L"识别常见输入法及候选窗口");
+    Check(!IsImeClassName(L"RuntimeHost") && !IsImeClassName(L"GameTimeWindow") &&
+          !IsImeClassName(L"SysDateTimePick32"), L"时间或运行时窗口不错误触发输入法保护");
+    Check(!DueForInputCheck(true, false, 1999) && DueForInputCheck(true, false, 2000),
+          L"同一输入目标按原间隔复查");
+    Check(DueForInputCheck(true, true, 80) && DueForInputCheck(false, false, 1),
+          L"同窗口控件切换或更换前台后无需等待轮询周期");
     Check(IsEditableClassName(L"RichEditD2DPT"), L"识别原生富文本输入控件");
     Check(IsEditableClassName(L"Scintilla"), L"识别代码/聊天输入控件");
     Check(!IsEditableClassName(L"Chrome_WidgetWin_1"), L"非输入窗口不误判");
@@ -273,15 +1073,16 @@ void TestInputAndMediaSelection() {
           L"不拥有键盘焦点的光标不触发输入保护");
     Check(IsUsableTextCaret(RECT{10, 10, 11, 28}, RECT{0, 0, 800, 600}, true),
           L"焦点窗口内有效文本光标触发输入保护");
-    for (const int transparency : {0, 1, 25, 50, 99, 100}) {
-        int transparentColumns = 0;
-        for (int coordinate = 0; coordinate < 100; ++coordinate) {
-            if (IsHoleMaskColumnTransparent(coordinate, transparency)) ++transparentColumns;
-        }
-        Check(transparentColumns == transparency, L"挖孔像素掩码精确匹配透明度百分比");
+    for (const int opacity : {0, 1, 25, 50, 75, 99, 100}) {
+        const auto fade = PresentWindow(WindowMode::ImmersionAutoHide, opacity, false);
+        Check(fade.alpha == (opacity * 255 + 50) / 100 && fade.clickThrough &&
+              PresentWindow(WindowMode::ImmersionHole, opacity, false).alpha == 255,
+              L"整体透明使用统一 Alpha，独立于圆孔裁剪");
     }
-    Check(IsHoleMaskColumnTransparent(-100, 50) ==
-          IsHoleMaskColumnTransparent(0, 50), L"挖孔掩码支持屏幕外负坐标");
+    Check(ShouldRenderWebView(false, false, false) && !ShouldRenderWebView(true, false, false) &&
+          !ShouldRenderWebView(false, true, false), L"最小化与隐藏时停止普通页面绘制");
+    Check(ShouldRenderWebView(false, true, true) && ShouldRenderWebView(true, true, true) &&
+          ShouldRenderWebView(true, false, true), L"显式后台媒体选项保留后台绘制");
     Check(IsSupportedWebNavigationUrl(L"https://www.bilibili.com/video"), L"允许 HTTPS 网页地址");
     Check(IsSupportedWebNavigationUrl(L"ABOUT:BLANK"), L"允许空白页地址");
     Check(!IsSupportedWebNavigationUrl(L"javascript:alert(1)"), L"拒绝脚本伪协议导航");
@@ -347,8 +1148,9 @@ void TestMediaBridgeCommands() {
           L"上一集命令映射正确");
     Check(MediaBridge::CommandScript(MediaCommand::Next).find(L"'next'") != std::wstring::npos,
           L"下一集命令映射正确");
-    Check(MediaBridge::CommandScript(MediaCommand::Next).find(L"window.frames.length") != std::wstring::npos &&
-          MediaBridge::CommandScript(MediaCommand::Next).find(L"frame.postMessage") != std::wstring::npos,
+    Check(MediaBridge::CommandScript(MediaCommand::Next).find(L".relay(name,value)") != std::wstring::npos &&
+          bootstrap.find(L"window.frames.length") != std::wstring::npos &&
+          bootstrap.find(L"frame.postMessage") != std::wstring::npos,
           L"顶层页面找不到媒体时向子框架转发命令");
     Check(MediaBridge::CommandScript(MediaCommand::HoldBackward, 99).find(L"const value=5;") != std::wstring::npos,
           L"长按倍速在媒体命令层限制为 2 到 5 倍");
@@ -504,6 +1306,8 @@ void TestLogStore() {
     Check(seed(L"XiaoChuang-1999-01-01.log", 5) &&
           seed(L"XiaoChuang-1999-01-02.log", 15) &&
           seed(L"XiaoChuang-1999-01-03.log", 40) &&
+          seed(L"XiaoChuang-2025-02-29.log", 90) &&
+          seed(L"XiaoChuang-not-a-date.log", 90) &&
           seed(L"keep-user-file.txt", 90), L"创建日志清理样本");
     logger.SetRetention(false, 3);
     Check(fs::exists(logger.Directory() / L"XiaoChuang-1999-01-03.log"),
@@ -519,9 +1323,19 @@ void TestLogStore() {
     logger.SetRetention(true, 3);
     Check(!fs::exists(logger.Directory() / L"XiaoChuang-1999-01-01.log"),
           L"3天自动清理生效");
+    Check(fs::exists(logger.Directory() / L"XiaoChuang-2025-02-29.log") &&
+          fs::exists(logger.Directory() / L"XiaoChuang-not-a-date.log"),
+          L"保留同长度但不符合实际日期的其他文件");
     Check(fs::exists(logger.Directory() / L"keep-user-file.txt"),
           L"日志清理不会删除用户其他文件");
-    logger.Write("webview.probe.timeout", "generation=3 serial=2");
+    Check(logger.Write("webview.probe.timeout", "generation=3 serial=2"), L"成功写入才返回成功");
+    Check(!logger.Write("diagnostics.video", "result=ok\nnot_an_event") &&
+          !logger.Write("bad\revent"), L"拒绝向单条日志中插入换行");
+    const auto invalidDir = root / L"not-a-directory";
+    std::ofstream(invalidDir, std::ios::binary).close();
+    xiaochuang::LogStore blocked(invalidDir / L"config.ini");
+    Check(!blocked.Write("diagnostics.video", "result=no_video"), L"目录不可用时报告写入失败");
+    fs::path daily;
     bool hasLog = false;
     for (const auto& entry : fs::directory_iterator(logger.Directory())) {
         if (entry.path().extension() != L".log") continue;
@@ -529,15 +1343,56 @@ void TestLogStore() {
         const std::string data((std::istreambuf_iterator<char>(input)),
                                std::istreambuf_iterator<char>());
         if (data.find("webview.probe.timeout") != std::string::npos &&
-            data.find("generation=3 serial=2") != std::string::npos) hasLog = true;
+            data.find("generation=3 serial=2") != std::string::npos) {
+            hasLog = true;
+            daily = entry.path();
+        }
     }
     Check(hasLog, L"按天生成含时间和数值事件的日志");
+    if (hasLog) {
+        constexpr auto almostFull = 16u * 1024 * 1024 - 1;
+        fs::resize_file(daily, almostFull, error);
+        Check(!error && !logger.Write("diagnostics.video", "result=no_video") &&
+              fs::file_size(daily) == almostFull, L"日志剩余容量不足一条时不截断写入");
+    }
     fs::remove_all(root, error);
     Check(!fs::exists(root), L"日志测试文件夹可清理");
 }
 
 void TestScriptResultDecoding() {
     using namespace xiaochuang;
+    const auto sample = ParseVideoReport(L"[1920,1080,0,120,4]");
+    Check(sample.status == VideoReport::Status::Sample &&
+          sample.text == L"1920 × 1080　播放中　累计 120 帧　丢帧 4" &&
+          sample.fields == "result=ok width=1920 height=1080 paused=0 total=120 dropped=4",
+          L"主文档快照只显示尺寸、状态与实际累计计数");
+    const auto missing = ParseVideoReport(L"[640,360,1,-1,-1]");
+    Check(ParseVideoReport(L"[640,360,1,0,0]").text.find(L"已暂停　累计 0 帧　丢帧 0") != std::wstring::npos &&
+          missing.text.find(L"未提供") != std::wstring::npos &&
+          missing.fields == "result=ok width=640 height=360 paused=1",
+          L"计数器不可用区别于零丢帧");
+    Check(ParseVideoReport(L"null").status == VideoReport::Status::NoVideo &&
+          ParseVideoReport(L"null").fields == "result=no_video",
+          L"无播放器时不推测帧数");
+    for (const auto input : {L"", L"[1,1,2,0,0]", L"[1280,720,0,50,55]", L"[0,1,0,0,0,0]",
+             L"[1,2,0,9999999999999999999999,0]", L"[1,1,1,1,1]https://example.org/secret",
+             L"\"title\"", L"[0,0,0,-13,0]", L"[0,0,0,0,", L"[0,0,0,1,\r\n0]", L"[65536,0,0,0,0]"}) {
+        const auto invalid = ParseVideoReport(input);
+        Check(invalid.status == VideoReport::Status::Invalid &&
+              invalid.text == L"无法读取视频统计" && invalid.fields == "result=invalid",
+              L"不展示、复制或写入非预期网页数据");
+    }
+    Check(RuntimeVersionNumber(L"159.0.4402.78 beta") == L"159.0.4402.78" &&
+          RuntimeVersionNumber(L"159.0.4402.78\ntext").empty() &&
+          RuntimeVersionNumber(L"1..2.3.4").empty() && RuntimeVersionNumber(L"1.2.3").empty(),
+          L"运行时版本只保留四段纯数字");
+    const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
+        RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
+    Check(runtime == std::string("version=1.5 request=") + kHostRequest +
+          " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
+          HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
+              .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
+          L"区分请求、实际未知、视图就绪和重启后生效的配置");
     Check(DecodeExecuteScriptString(L"\"hello\\nworld\"") == L"hello\nworld",
           L"ExecuteScript 结果解码常用转义");
     Check(DecodeExecuteScriptString(L"\"\\u4F60\\u597D\"") == L"你好",
@@ -548,10 +1403,46 @@ void TestScriptResultDecoding() {
 
 } // namespace
 
-int wmain() {
+int RunConfigBenchmark();
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"--benchmark-config") return RunConfigBenchmark();
+    if (argc == 2 && std::wstring(argv[1]) == L"--media-scripts") {
+        // Export exactly the generated JavaScript, including the C++ command
+        // wrapper. The Node tests never load a WebView or navigate to a site.
+        using namespace xiaochuang;
+        const auto emit = [](const std::wstring& text) {
+            const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (!length) return false;
+            std::string bytes(length, '\0');
+            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.c_str(), -1,
+                                     bytes.data(), length, nullptr, nullptr)) return false;
+            std::cout.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            return std::cout.good();
+        };
+        if (!emit(MediaBridge::BootstrapScript())) return 2;
+        for (auto action : {MediaCommand::TogglePlay, MediaCommand::SeekBackward, MediaCommand::SeekForward,
+                            MediaCommand::HoldBackward, MediaCommand::HoldForward, MediaCommand::StopHold,
+                            MediaCommand::Previous, MediaCommand::Next, MediaCommand::Pause}) {
+            if (!emit(MediaBridge::CommandScript(action, 3))) return 2;
+        }
+        return emit(MediaBridge::DiagnosticScript()) && emit(MediaBridge::FullscreenAspectScript()) ? 0 : 2;
+    }
+    TestBrowserLayout();
+    TestClientResize();
+    TestBrowserBounds();
+    TestSettingsViewport();
+    TestSettingsScrolling();
+    TestLibrary();
+    TestTabCommands();
+    TestIniTransaction();
+    TestNavigationInput();
+    TestAsyncGuards();
+    TestHoleShape();
     TestConfigMigration();
     TestLogStore();
     TestWindowTransitions();
+    TestHotkeyChanges();
     TestHoldGestures();
     TestInputAndMediaSelection();
     TestRawMouseButtons();

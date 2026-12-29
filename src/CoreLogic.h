@@ -14,11 +14,115 @@ struct OneShotDeadline {
     ULONGLONG due = 0;
     void Arm(ULONGLONG now, UINT delay) { due = now + delay; }
     void Cancel() { due = 0; }
+    bool Ready(ULONGLONG now) const { return due && now >= due; }
     bool Consume(ULONGLONG now) {
-        if (!due || now < due) return false;
+        if (!Ready(now)) return false;
         Cancel();
         return true;
     }
+};
+
+// Only selection changes are coalesced. A tab edit or any other full save
+// writes the latest model immediately and supersedes this pending save.
+class TabSelectionSave {
+public:
+    static constexpr UINT quietMs = 180;
+    static constexpr UINT maxMs = 800;
+
+    // Zero requests an immediate save even if WM_TIMER is starved by input.
+    UINT Schedule(ULONGLONG now) {
+        if (!due_) limit_ = now + maxMs;
+        if (now >= limit_) return 0;
+        due_ = (std::min)(limit_, now + quietMs);
+        return static_cast<UINT>(due_ - now);
+    }
+    bool Pending() const { return due_ != 0; }
+    bool Ready(ULONGLONG now) const { return Pending() && now >= due_; }
+    bool Cancel() {
+        const bool wasPending = due_ != 0;
+        limit_ = due_ = 0;
+        return wasPending;
+    }
+private:
+    ULONGLONG limit_ = 0, due_ = 0;
+};
+
+// A transient controller error must not leave the last resize unapplied.
+// Retry the latest desired state, never a saved rectangle or visibility value.
+class ControllerRetry {
+public:
+    UINT Failed(ULONGLONG now) {
+        constexpr UINT delays[] = {50, 200, 800};
+        if (timer_.due || attempts_ == std::size(delays)) return 0;
+        const UINT delay = delays[attempts_++];
+        timer_.Arm(now, delay);
+        return delay;
+    }
+    bool Consume(ULONGLONG now) { return timer_.Consume(now); }
+    bool Reset() {
+        const bool armed = timer_.due != 0;
+        timer_.Cancel();
+        attempts_ = 0;
+        return armed;
+    }
+private:
+    OneShotDeadline timer_;
+    size_t attempts_ = 0;
+};
+
+// A failed probe belongs to the page that timed out. A manual repair or
+// browser-process exit belongs to the controller and must survive a tab switch.
+class WebViewRecovery {
+public:
+    enum class Cause { Timeout, Required };
+    enum class Decision { Rebuild, Recheck, Stop };
+
+    static constexpr UINT cooldown = 60000;
+    bool Pending() const { return queued_.has_value(); }
+
+    template<class Post>
+    bool Request(Cause cause, Post post) {
+        if (queued_) {
+            if (cause == Cause::Required) queued_ = cause;
+            return true;
+        }
+        if (!post(++ticket_)) return false;
+        queued_ = cause;
+        return true;
+    }
+    void CancelTimeout() {
+        if (queued_ == Cause::Timeout) queued_.reset();
+    }
+    void ClearQueue() { queued_.reset(); }
+
+    bool Dispatch(UINT_PTR ticket, bool visible, ULONGLONG now) {
+        if (!queued_ || ticket != ticket_) return false;
+        const bool automatic = *queued_ == Cause::Timeout;
+        queued_.reset();
+        if (automatic && !visible) return false;
+        // Start the cooldown only for a rebuild that actually runs.
+        if (automatic) nextAllowed_ = now + cooldown;
+        checkingReplacement_ = automatic;
+        return true;
+    }
+
+    // Never loop on an unresponsive replacement. A successful probe, a
+    // user navigation or returning to the window permits a fresh attempt.
+    void Resume() { checkingReplacement_ = false; }
+    bool CheckingReplacement() const { return checkingReplacement_; }
+    UINT Remaining(ULONGLONG now) const {
+        return nextAllowed_ > now ? static_cast<UINT>(nextAllowed_ - now) : 0;
+    }
+    Decision OnTimeout(ULONGLONG now) const {
+        if (checkingReplacement_) return Decision::Stop;
+        return Remaining(now) ? Decision::Recheck : Decision::Rebuild;
+    }
+
+private:
+    std::optional<Cause> queued_;
+    UINT_PTR ticket_ = 0;
+    ULONGLONG nextAllowed_ = 0;
+    bool checkingReplacement_ = false;
 };
 
 // The top document uses zero. Each embedded document gets an independent
@@ -118,6 +222,24 @@ constexpr WindowPresentation PresentWindow(WindowMode mode, int opacity, bool ho
     const int percent = opacity < 0 ? 0 : (opacity > 100 ? 100 : opacity);
     return {!immersive, immersive,
             static_cast<BYTE>(fade ? (percent * 255 + 50) / 100 : 255)};
+}
+
+struct ImmersionRefresh {
+    UINT intervalMs = 0;
+    bool trackCursor = false;
+};
+
+// No pointer polling for a fixed alpha or a zero-radius hole. Keep a
+// maintenance tick only until a failed alpha/region write has succeeded.
+constexpr ImmersionRefresh PlanImmersionRefresh(WindowMode mode, const AppSettings& settings,
+                                               int appliedAlpha, bool hasRegion) {
+    const auto idle = PresentWindow(mode, settings.autoHideOpacityPercent, false);
+    if (!idle.clickThrough) return {};
+    if (mode == WindowMode::ImmersionHole && settings.holeRadius > 0)
+        return {static_cast<UINT>(std::clamp(settings.holeRefreshMs, 10, 100)), true};
+    const auto hover = PresentWindow(mode, settings.autoHideOpacityPercent, true, settings.hoverOpacityPercent);
+    if (hover.alpha != idle.alpha) return {50, true};
+    return {hasRegion || appliedAlpha != idle.alpha ? 50U : 0U, false};
 }
 
 enum class WindowEvent {

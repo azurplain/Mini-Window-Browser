@@ -225,11 +225,9 @@ void WindowModeController::RefreshDisplayGeometry() {
 
 void WindowModeController::RefreshImmersionTimer() {
     if (!window_ || !settings_) return;
-    const bool hole = state_.visibleMode == WindowMode::ImmersionHole;
-    const bool running = IsImmersive() && !state_.hidden && !IsIconic(window_) &&
-                         (!hole || settings_->holeRadius > 0);
-    const UINT interval = !running ? 0U : hole
-        ? static_cast<UINT>(std::clamp(settings_->holeRefreshMs, 10, 100)) : 50U;
+    const UINT interval = IsImmersive() && !state_.hidden && !IsIconic(window_)
+        ? PlanImmersionRefresh(state_.visibleMode, *settings_, appliedAlpha_,
+                               coverage_ != HoleCoverage::Outside).intervalMs : 0;
     if (interval == immersionInterval_) return;
     if (interval) {
         if (SetTimer(window_, kImmersionTimerId, interval, nullptr)) immersionInterval_ = interval;
@@ -241,20 +239,33 @@ void WindowModeController::RefreshImmersionTimer() {
 
 void WindowModeController::OnImmersionTimer() {
     if (!window_ || !settings_ || !IsImmersive() || state_.hidden || IsIconic(window_)) return;
-    POINT cursor{};
-    if (!GetCursorPos(&cursor)) return;
+    const auto plan = PlanImmersionRefresh(state_.visibleMode, *settings_, appliedAlpha_,
+                                            coverage_ != HoleCoverage::Outside);
+    if (!plan.trackCursor) {
+        // Clearing a disabled hole must also work while cursor access is unavailable.
+        ClearRegion();
+        InvalidateHoleGeometry();
+        hoverApplied_ = hoverCandidate_ = false;
+        UpdateAlpha();
+        if (immersionInterval_) RefreshImmersionTimer();
+        return;
+    }
     if (state_.visibleMode == WindowMode::ImmersionHole) {
+        if (appliedAlpha_ != 255) UpdateAlpha();
+        POINT cursor{};
+        if (!GetCursorPos(&cursor)) return;
+        const int radius = settings_->holeRadius;
         // Keep full cursor precision: rounding in v1.4.3 made the hole jump
         // in 4px steps and magnified the timer's visible lag.
-        if (cursor.x == lastCursor_.x && cursor.y == lastCursor_.y) return;
+        if (cursor.x == lastCursor_.x && cursor.y == lastCursor_.y && radius == lastHoleRadius_) return;
         lastCursor_ = cursor;
+        lastHoleRadius_ = radius;
         POINT client = cursor;
         RECT bounds{};
         if (!ScreenToClient(window_, &client) || !GetClientRect(window_, &bounds)) {
             InvalidateHoleGeometry();
             return;
         }
-        const int radius = std::max(0, settings_->holeRadius);
         const auto next = ClassifyHole(bounds, client, radius);
         if (!HoleNeedsUpdate(coverage_, next)) return;
         if (next == HoleCoverage::Outside) {
@@ -277,12 +288,13 @@ void WindowModeController::OnImmersionTimer() {
         return;
     }
 
+    if (coverage_ != HoleCoverage::Outside) ClearRegion();
     CURSORINFO cursorInfo{sizeof(cursorInfo)};
     if (!GetCursorInfo(&cursorInfo)) return;
     const bool cursorVisible = (cursorInfo.flags & CURSOR_SHOWING) != 0;
     RECT windowRect{};
-    GetWindowRect(window_, &windowRect);
-    const bool candidate = cursorVisible && PtInRect(&windowRect, cursor) != FALSE;
+    if (cursorVisible && !GetWindowRect(window_, &windowRect)) return;
+    const bool candidate = cursorVisible && PtInRect(&windowRect, cursorInfo.ptScreenPos) != FALSE;
     const ULONGLONG now = GetTickCount64();
     if (candidate != hoverCandidate_) {
         hoverCandidate_ = candidate;
@@ -340,11 +352,8 @@ void WindowModeController::RefreshVisualState() {
         return;
     }
     UpdateAlpha();
-    if (state_.visibleMode == WindowMode::ImmersionHole) {
-        InvalidateHoleGeometry();
-        OnImmersionTimer();
-        RefreshImmersionTimer();
-    }
+    OnImmersionTimer();
+    RefreshImmersionTimer();
 }
 
 void WindowModeController::RefreshFrameAppearance() const {

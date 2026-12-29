@@ -8,6 +8,7 @@
 #include <iostream>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
@@ -142,6 +143,17 @@ bool RenderSupport(const std::filesystem::path& out, const std::filesystem::path
     HMODULE module = LoadLibraryExW(exe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
     if (!module) return false;
     ThemeManager theme;
+    // Inspect the actual DIB selected by the browser toolbar after a wide
+    // frame. A transient dialog must never inflate that long-lived surface.
+    const auto toolbarBytes = [&]() {
+        Canvas strip(3840, 136);
+        BITMAP bitmap{};
+        if (strip.old) theme.PaintBuffered(strip.dc, 3840, 136, [&](HDC dc) {
+            GetObjectW(GetCurrentObject(dc, OBJ_BITMAP), sizeof(bitmap), &bitmap);
+        });
+        return bitmap.bmWidthBytes * bitmap.bmHeight;
+    };
+    const LONG before = toolbarBytes();
     SupportCodes codes;
     bool ok = true;
     int count = 0;
@@ -154,12 +166,22 @@ bool RenderSupport(const std::filesystem::path& out, const std::filesystem::path
         if (!frame.old) { DeleteObject(font); ok = false; break; }
         for (bool dark : {false, true}) {
             theme.SetMode(dark ? ThemeMode::Dark : ThemeMode::Light);
-            bool drawn = false;
-            theme.PaintBuffered(frame.dc, frame.width, frame.height, [&](HDC dc) {
-                drawn = codes.Draw(module, theme, dc, frame.width, frame.height, font);
-            });
-            ok &= drawn;
+            ok &= codes.Draw(module, theme, frame.dc, frame.width, frame.height, font);
             GdiFlush();
+            ok &= GetPixel(frame.dc, 0, 0) == theme.Palette().window;
+            // Expose only a strip in one code. A cached repaint must restore
+            // exactly these pixels without touching the rest of the dialog.
+            const RECT patch{px(55), px(55), px(155), px(76)};
+            const auto bytes = static_cast<size_t>(frame.width) * frame.height * sizeof(DWORD);
+            std::vector<BYTE> expected(bytes);
+            std::memcpy(expected.data(), frame.pixels, bytes);
+            const int saved = SaveDC(frame.dc);
+            IntersectClipRect(frame.dc, patch.left, patch.top, patch.right, patch.bottom);
+            theme.FillBackground(frame.dc, patch, RGB(2, 173, 4));
+            ok &= codes.Draw(module, theme, frame.dc, frame.width, frame.height, font);
+            RestoreDC(frame.dc, saved);
+            GdiFlush();
+            ok &= std::memcmp(frame.pixels, expected.data(), bytes) == 0;
             for (int x : {px(142), px(410)}) {
                 // Every code must contain detail and retain a white quiet zone
                 // on all four sides, even in dark mode.
@@ -184,6 +206,42 @@ bool RenderSupport(const std::filesystem::path& out, const std::filesystem::path
             ++count;
         }
         DeleteObject(font);
+    }
+    codes = {}; // The same cleanup as WM_NCDESTROY.
+    const LONG after = toolbarBytes();
+    std::cout << "toolbar_buffer_bytes before=" << before << " after=" << after << '\n';
+    ok &= before > 0 && before == after;
+    // Exercise the real cache lifetime, including a failed resource lookup
+    // between two successful draws of exactly the same size.
+    Canvas panel(SupportCodes::Width, SupportCodes::Height);
+    const auto labelFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    if (!panel.old || !labelFont) ok = false;
+    else {
+        const auto draw = [&](HMODULE source) {
+            return codes.Draw(source, theme, panel.dc, panel.width, panel.height, labelFont);
+        };
+        ok &= draw(module);
+        GdiFlush();
+        const auto bytes = static_cast<size_t>(panel.width) * panel.height * sizeof(DWORD);
+        std::vector<BYTE> reference(bytes);
+        std::memcpy(reference.data(), panel.pixels, bytes);
+        ok &= !draw(GetModuleHandleW(nullptr));
+        GdiFlush();
+        ok &= std::memcmp(panel.pixels, reference.data(), bytes) != 0;
+        ok &= draw(module);
+        GdiFlush();
+        ok &= std::memcmp(panel.pixels, reference.data(), bytes) == 0;
+        codes = {};
+        GdiFlush();
+        const DWORD warm = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        for (int cycle = 0; cycle < 12; ++cycle) {
+            ok &= draw(module);
+            codes = {};
+        }
+        GdiFlush();
+        const DWORD closed = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        std::cout << "support_gdi_before_after_12_closes=" << warm << ',' << closed << '\n';
+        ok &= warm > 0 && warm == closed;
     }
     FreeLibrary(module);
     std::cout << "support resource renders=" << count << " passed=" << ok << '\n';
@@ -220,7 +278,7 @@ bool MeasureLabels() {
         measure("privacy", L"日志仅保存在本机，不记录网址、网页标题或输入内容。", {0, 0, px(642), px(26)});
         for (const auto text : {L"日志与诊断 ▾", L"未检测到视频", L"日志写入失败", L"正在记录…"})
             measure("logs", text, {0, 0, px(152), px(30)});
-        measure("about", L"关于 v1.5", {0, 0, px(120), px(30)});
+        measure("about", L"关于 v1.5.1", {0, 0, px(120), px(30)});
         measure("homepage", L"GitHub 主页", {0, 0, px(152), px(30)});
         measure("support", L"赞赏", {0, 0, px(108), px(30)});
         measure("alipay", L"支付宝", {0, 0, px(252), px(34)});

@@ -1,12 +1,12 @@
 #include "SupportCodes.h"
 
-#include "ThemeManager.h"
 #include "../Resource.h"
 
 #include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <vector>
 
 #pragma comment(lib, "windowscodecs.lib")
 
@@ -58,26 +58,12 @@ bool Decode(HMODULE module, IWICImagingFactory* factory, const CodeSource& sourc
     return SUCCEEDED(format->CopyPixels(nullptr, side * 4, side * side * 4,
                                        reinterpret_cast<BYTE*>(pixels.data())));
 }
-} // namespace
 
-bool SupportCodes::Load(HMODULE module, int side) {
-    if (side <= 0 || side > 2048) return false;
-    if (side == size_) return true;
-    size_ = 0;
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(factory.GetAddressOf())))) return false;
-    for (size_t i = 0; i < pixels_.size(); ++i)
-        if (!Decode(module, factory.Get(), sources[i], side, pixels_[i])) return false;
-    size_ = side;
-    return true;
-}
-
-bool SupportCodes::Draw(HMODULE module, const ThemeManager& theme, HDC dc, int width, int height, HFONT font) {
+bool Render(HMODULE module, const ThemeManager& theme, HDC dc, int width, int height, HFONT font) {
     const auto& palette = theme.Palette();
     theme.FillBackground(dc, {0, 0, width, height}, palette.window);
     const auto px = [width, height](int value) {
-        return std::min(MulDiv(width, value, Width), MulDiv(height, value, Height));
+        return std::min(MulDiv(width, value, SupportCodes::Width), MulDiv(height, value, SupportCodes::Height));
     };
     const int saved = SaveDC(dc);
     if (!saved) return false;
@@ -85,7 +71,10 @@ bool SupportCodes::Draw(HMODULE module, const ThemeManager& theme, HDC dc, int w
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, palette.text);
     const int side = px(228);
-    bool ok = Load(module, side);
+    ComPtr<IWICImagingFactory> factory;
+    bool ok = side > 0 && side <= 2048 &&
+              SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                         IID_PPV_ARGS(factory.GetAddressOf())));
     if (ok) {
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -98,11 +87,16 @@ bool SupportCodes::Draw(HMODULE module, const ThemeManager& theme, HDC dc, int w
         SelectObject(dc, GetStockObject(DC_PEN));
         SelectObject(dc, GetStockObject(WHITE_BRUSH));
         SetDCPenColor(dc, palette.border);
-        for (size_t i = 0; i < pixels_.size(); ++i) {
+        std::vector<DWORD> pixels;
+        for (size_t i = 0; i < std::size(sources); ++i) {
+            if (!Decode(module, factory.Get(), sources[i], side, pixels)) {
+                ok = false;
+                break;
+            }
             const int left = i == 0 ? width / 2 - px(8) - tile : width / 2 + px(8);
             RoundRect(dc, left, top, left + tile, top + tile, px(20), px(20));
             ok &= SetDIBitsToDevice(dc, left + inset, top + inset, side, side, 0, 0, 0, side,
-                                    pixels_[i].data(), &info, DIB_RGB_COLORS) != 0;
+                                    pixels.data(), &info, DIB_RGB_COLORS) != 0;
             RECT label{left, top + tile + px(6), left + tile, height - px(8)};
             DrawTextW(dc, sources[i].label, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
@@ -114,6 +108,31 @@ bool SupportCodes::Draw(HMODULE module, const ThemeManager& theme, HDC dc, int w
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     RestoreDC(dc, saved);
+    return ok;
+}
+
+} // namespace
+
+bool SupportCodes::Draw(HMODULE module, const ThemeManager& theme, HDC dc, int width, int height, HFONT font) {
+    if (!dc || width <= 0 || height <= 0) return false;
+    // Keep the complete panel only while it is open. The shared toolbar
+    // buffer otherwise retains the widest bar times the tallest dialog.
+    const Key next{module, font, width, height, theme.IsDark()};
+    if (!frame_ || width != key_.width || height != key_.height)
+        frame_ = std::make_unique<PaintSurface>();
+    HDC surface = frame_->Reserve(width, height);
+    if (!surface) {
+        frame_.reset();
+        key_ = {};
+        return Render(module, theme, dc, width, height, font);
+    }
+    bool ok = true;
+    if (next != key_) {
+        ok = Render(module, theme, surface, width, height, font);
+        key_ = ok ? next : Key{};
+    }
+    if (!BitBlt(dc, 0, 0, width, height, surface, 0, 0, SRCCOPY))
+        return Render(module, theme, dc, width, height, font);
     return ok;
 }
 

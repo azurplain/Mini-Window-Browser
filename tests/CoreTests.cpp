@@ -250,6 +250,82 @@ void TestBrowserBounds() {
     Check(sent == std::vector<LONG>{630, 630}, L"尺寸请求失败不原地循环，下次布局仍能重试");
 }
 
+void TestControllerUpdates() {
+    using namespace xiaochuang;
+    BrowserVisibility visibility;
+    std::vector<bool> writes;
+    const auto record = [&](bool state) { writes.push_back(state); return true; };
+    visibility.Update(true, record);
+    visibility.Update(true, record);
+    visibility.Update(false, [&](bool desired) {
+        if (!desired) visibility.Update(true, record);
+        return record(desired);
+    });
+    visibility.Update(true, record);
+    Check(writes == std::vector<bool>{true, false, true}, L"隐藏提交中发生恢复，最终可见性与最新窗口状态一致");
+    writes.clear();
+    visibility.Update(false, [&](bool desired) {
+        visibility.Update(true, record);
+        visibility.Update(false, record);
+        return record(desired);
+    });
+    Check(writes == std::vector<bool>{false}, L"多次同步嵌套消息只保留最后一次意图");
+    writes.clear();
+    visibility.Update(true, [&](bool desired) {
+        if (writes.empty()) {
+            visibility.Reset();
+            visibility.Update(true, record);
+        }
+        return record(desired);
+    });
+    Check(writes == std::vector<bool>{true, true}, L"控制器更换后旧的可见状态不污染新视图");
+    writes.clear();
+    visibility.Update(false, [&](bool value) { record(value); return false; });
+    visibility.Update(true, record);
+    Check(writes == std::vector<bool>{false, true}, L"隐藏提交失败后不复用旧的显示缓存");
+
+    // Simulate dispatching one new state during every controller call.
+    // No COM feedback cycle may hold the UI thread until the input stops.
+    BrowserVisibility alternating;
+    int burst = 0;
+    const bool settled = alternating.Update(false, [&](bool value) {
+        if (++burst < 512) alternating.Update(!value, record);
+        return true;
+    });
+    std::wcout << L"visibility_reentrant_writes=" << burst << L'\n';
+    Check(!settled && burst > 1 && burst <= 8, L"持续嵌套显隐写入时及时把控制权交还给窗口消息循环");
+
+    writes.clear();
+    ControllerRetry retry;
+    const bool rescheduled = retry.Failed(0) == 50 && retry.Consume(50);
+    Check(rescheduled && alternating.Update(true, record) && alternating.Update(true, record) &&
+          writes == std::vector<bool>{true}, L"让出消息循环后读取当前状态，不再提交被覆盖的旧请求");
+    retry.Reset();
+    Check(retry.Failed(1000) == 50 && retry.Failed(1010) == 0 && !retry.Consume(1049) &&
+          retry.Consume(1050) && !retry.Consume(1050), L"连续尺寸失败合并，不延长已安排的重试");
+    Check(retry.Failed(1050) == 200 && retry.Consume(1250) &&
+          retry.Failed(1250) == 800 && retry.Consume(2050) &&
+          retry.Failed(2050) == 0 && !retry.Consume(9000), L"连续失败最多自动重试三次，不轮询");
+    retry.Reset();
+    Check(retry.Failed(10000) == 50 && retry.Reset() && !retry.Consume(10050) &&
+          retry.Failed(10060) == 50 && !retry.Consume(10070) && retry.Consume(10110),
+          L"成功、最小化或关闭后不消费陈旧定时器");
+    BrowserBounds bounds;
+    const RECT original{7, 68, 640, 360}, latest{7, 68, 940, 480};
+    std::vector<LONG> sent;
+    retry.Reset();
+    const auto send = [&](const RECT& r) {
+        sent.push_back(r.right);
+        if (sent.size() == 1) { retry.Failed(10); return false; }
+        retry.Reset();
+        return true;
+    };
+    bounds.Update(original, send);
+    if (retry.Consume(60)) bounds.Update(latest, send);
+    for (int i = 0; i < 1000; ++i) bounds.Update(latest, send);
+    Check(sent == std::vector<LONG>{640, 940}, L"重试重读当前尺寸，成功后同尺寸不重复提交");
+}
+
 void TestSettingsViewport() {
     using namespace xiaochuang;
     SettingsGap fade{540, 608, true};
@@ -325,6 +401,47 @@ void TestSettingsScrolling() {
     view.Wheel(-1, 80);
     Check(view.wheelRemainder == 0 && view.Wheel(2, 80) == view.scroll - 1,
           L"底部不累积向下的滚动余量");
+
+    // A high-resolution stream can arrive while the last detent is still
+    // animating. Its first delta must be measured from the visible row.
+    view = SettingsViewport{500, 50, 1800, 400};
+    view.scroll = wheel.Request(view, -120, 72, true, 2000);
+    const int shown = view.scroll;
+    view.scroll = wheel.Request(view, -5, 72, true, 2001);
+    std::cout << "wheel_takeover shown=" << shown << " step=" << view.scroll - shown << " expected=3\n";
+    Check(!wheel.active && view.scroll == shown + 3 && wheel.Tick(view.scroll, 2200) == view.scroll,
+          L"高精度滚动从画面当前位置接管，不跳至上一滚轮刻度的终点");
+    for (int i = 1; i < 24; ++i) view.scroll = wheel.Request(view, -5, 72, true, 2210 + i);
+    Check(view.scroll == shown + 72 && view.wheelRemainder == 0, L"高精度接管后的整段位移不夹带上次动画余量");
+
+    bool exact = true;
+    int sequences = 0;
+    for (int pixels : {17, 24, 72, 77, 130, 216}) {
+        for (int start : {0, 10, 400, 1300, 1350}) {
+            for (int first : {-120, 120}) {
+                for (int precision : {-60, -15, -5, -1, 1, 5, 15, 60}) {
+                    SettingsViewport sample{500, 50, 1800, start};
+                    SettingsWheel motion;
+                    sample.scroll = motion.Request(sample, first, pixels, true, 100);
+                    auto reference = sample;
+                    for (int n = 0; n < 120; ++n) {
+                        reference.scroll = reference.Wheel(precision, pixels);
+                        sample.scroll = motion.Request(sample, precision, pixels, true, 102 + n);
+                        exact &= !motion.active && sample.scroll == reference.scroll &&
+                                 sample.wheelRemainder == reference.wheelRemainder;
+                    }
+                    ++sequences;
+                }
+            }
+        }
+    }
+    std::cout << "wheel_takeover_sequences=" << sequences << '\n';
+    Check(exact, L"不同缩放和方向下的精细滚动接管与直接输入逐步一致");
+    view.scroll = 400;
+    view.scroll = wheel.Request(view, -120, 72, true, 2400);
+    const int beforePage = view.scroll;
+    view.scroll = wheel.Request(view, -120, view.Page(), false, 2401);
+    Check(!wheel.active && view.scroll == beforePage + view.Page(), L"按页滚动不会叠加上一帧未完成的距离");
 
     SettingsScrollAnchor anchor;
     const int end = view.Clamp(view.content);
@@ -411,6 +528,38 @@ void TestSettingsScrolling() {
     Check(resize && folded, L"只改高度不重排控件，折叠和缩放仍按原始行定位");
     std::cout << "settings_scrolling steps=" << steps << " sheet_moves=" << sheetMoves
               << " row_layouts=" << controlLayouts << std::endl;
+}
+
+void TestTabSelectionSave() {
+    using namespace xiaochuang;
+    OneShotDeadline slider;
+    slider.Arm(1000, 250);
+    slider.Arm(1240, 250);
+    Check(!slider.Ready(1250) && slider.Ready(1490) && slider.Ready(1500),
+          L"透明度滑块连续拖动时忽略已排队的旧计时消息");
+    slider.Cancel();
+    Check(!slider.Ready(2000), L"其他完整保存已包含滑块值，过期通知不会重复写配置");
+    TabSelectionSave save;
+    Check(!save.Pending() && save.Schedule(0) == 180 && save.Pending() &&
+          !save.Ready(179) && save.Ready(180),
+          L"一次选择等待短暂停顿再写盘");
+    Check(save.Cancel() && !save.Pending() && !save.Ready(999) && !save.Cancel(),
+          L"其他设置保存、增删标签或正常退出时立即结清，旧消息失效");
+    Check(save.Schedule(1000) == 180 && save.Schedule(1170) == 180 &&
+          !save.Ready(1180) && !save.Ready(1349) && save.Ready(1350),
+          L"连续切换只留下最后一次，旧计时消息不会提前保存");
+    save.Cancel();
+    constexpr ULONGLONG start = 0x100000000ULL;
+    bool bounded = true;
+    for (UINT elapsed = 0; elapsed < TabSelectionSave::maxMs; ++elapsed) {
+        const auto interval = save.Schedule(start + elapsed);
+        bounded &= interval == std::min(TabSelectionSave::quietMs, TabSelectionSave::maxMs - elapsed);
+    }
+    Check(bounded && !save.Ready(start + 799) && save.Ready(start + 800) &&
+          save.Schedule(start + 805) == 0, L"切换密集且计时器被推迟时也有保存上限");
+    save.Cancel();
+    Check(save.Schedule(start + 810) == 180 && !save.Ready(start + 820),
+          L"保存后立即开始的新一轮切换不受旧计时器干扰");
 }
 
 void TestTabCommands() {
@@ -608,6 +757,87 @@ void TestIniTransaction() {
           L"损坏的 UTF-16 输入不会被新设置覆盖");
     fs::remove(path);
     fs::remove(root);
+}
+
+void TestWebViewRecovery() {
+    using Recovery = xiaochuang::WebViewRecovery;
+    using Cause = Recovery::Cause;
+    using Decision = Recovery::Decision;
+    Recovery recovery;
+    int posts = 0;
+    UINT_PTR ticket = 0;
+    const auto post = [&](UINT_PTR next) {
+        ++posts;
+        ticket = next;
+        return true;
+    };
+    Check(recovery.OnTimeout(1000) == Decision::Rebuild &&
+          !recovery.Request(Cause::Timeout, [](UINT_PTR) { return false; }) &&
+          !recovery.Pending() && !recovery.Remaining(1000), L"投递失败不进入冷却，不遗留待重建状态");
+    recovery.Request(Cause::Timeout, post);
+    const auto stale = ticket;
+    recovery.CancelTimeout();
+    Check(!recovery.Pending() && !recovery.Dispatch(stale, true, 1001),
+          L"切页后已排队的旧超时不重建新页面");
+    recovery.Request(Cause::Timeout, post);
+    Check(!recovery.Dispatch(stale, true, 1002) && recovery.Pending() && !recovery.Remaining(1002),
+          L"旧消息不能提前消费同一宿主的新请求");
+    Check(!recovery.Dispatch(ticket, false, 1003) && !recovery.Pending() && !recovery.Remaining(1003),
+          L"排队后隐藏或最小化不自动重建，不消耗冷却");
+    recovery.Request(Cause::Timeout, post);
+    recovery.Request(Cause::Timeout, post);
+    Check(posts == 3 && recovery.Dispatch(ticket, true, 2000) &&
+          !recovery.Dispatch(ticket, true, 2001) && recovery.Remaining(2001) == 59999,
+          L"重复超时只提交一次，冷却从真正执行时算起");
+    Check(recovery.CheckingReplacement() && recovery.OnTimeout(9000) == Decision::Stop &&
+          recovery.OnTimeout(63000) == Decision::Stop,
+          L"自动重建的同一页面持续无响应不会循环重建");
+    recovery.Resume();
+    const ULONGLONG now = 12000;
+    Check(!recovery.CheckingReplacement() && recovery.OnTimeout(now) == Decision::Recheck &&
+          recovery.Remaining(now) == 50000, L"用户切页后冷却期间超时，安排一次复查");
+    xiaochuang::OneShotDeadline recheck;
+    recheck.Arm(now, recovery.Remaining(now));
+    Check(!recheck.Consume(61999) && recheck.Consume(62000) && !recheck.Consume(62001) &&
+          recovery.OnTimeout(64000) == Decision::Rebuild, L"冷却到期先复查，确认仍无响应方可重建");
+
+    recovery.Request(Cause::Timeout, post);
+    const auto timed = ticket;
+    recovery.Request(Cause::Required, post);
+    recovery.CancelTimeout();
+    Check(posts == 4 && timed == ticket && recovery.Dispatch(timed, false, 65000) &&
+          !recovery.CheckingReplacement() && !recovery.Remaining(65000),
+          L"手动或进程故障请求可以接管已排队的超时，不受换页隐藏影响");
+    recovery.Request(Cause::Required, post);
+    recovery.Request(Cause::Timeout, post);
+    recovery.CancelTimeout();
+    Check(recovery.Pending() && recovery.Dispatch(ticket, true, 66000),
+          L"迟到的超时不能降级必要重建");
+    recovery.Request(Cause::Required, post);
+    recovery.ClearQueue();
+    Check(!recovery.Dispatch(ticket, true, 67000), L"关闭控制器后不再接收上一代的重建消息");
+
+    bool bounded = true;
+    int scenarios = 0;
+    for (UINT wait = 3; wait <= 30; ++wait) {
+        for (UINT elapsed = 0; elapsed <= 60000; elapsed += 125) {
+            Recovery session;
+            const ULONGLONG start = 0x100000000ULL + wait;
+            session.Request(Cause::Timeout, post);
+            bounded &= session.Dispatch(ticket, true, start);
+            session.Resume();
+            const auto deadline = start + elapsed + wait * 1000 + 2000;
+            if (deadline < start + Recovery::cooldown) {
+                bounded &= session.OnTimeout(deadline) == Decision::Recheck &&
+                           deadline + session.Remaining(deadline) == start + Recovery::cooldown;
+            } else {
+                bounded &= session.OnTimeout(deadline) == Decision::Rebuild && !session.Remaining(deadline);
+            }
+            ++scenarios;
+        }
+    }
+    std::cout << "probe_cooldown_scenarios=" << scenarios << '\n';
+    Check(bounded, L"3–30 秒等待范围及超过 32 位的系统时钟下，复查不越过冷却边界");
 }
 
 void TestAsyncGuards() {
@@ -926,6 +1156,56 @@ void TestConfigMigration() {
     Check(legacyPresetState.presets[0].blankPageCheckSeconds == 5,
           L"旧版预设白屏检测等待默认5秒");
     DeleteFileW(path.c_str());
+}
+
+void TestImmersionRefresh() {
+    using namespace xiaochuang;
+    AppSettings settings{};
+    const auto plan = [&](WindowMode mode, int alpha, bool region = false) {
+        return PlanImmersionRefresh(mode, settings, alpha, region);
+    };
+    for (auto mode : {WindowMode::Normal, WindowMode::Maximized, WindowMode::Hidden}) {
+        const auto result = plan(mode, -1, true);
+        Check(!result.intervalMs && !result.trackCursor, L"非沉浸状态不跟踪光标或启动维护计时器");
+    }
+    constexpr auto fade = WindowMode::ImmersionAutoHide, hole = WindowMode::ImmersionHole;
+    const auto initial = plan(fade, 255);
+    Check(initial.trackCursor && initial.intervalMs == 50, L"默认移入隐藏保持原来的轮询间隔");
+    size_t fixed = 0, responsive = 0;
+    bool correct = true;
+    for (int idle = 0; idle <= 100; ++idle) {
+        settings.autoHideOpacityPercent = idle;
+        for (int hover = 0; hover <= 100; ++hover) {
+            settings.hoverOpacityPercent = hover;
+            const int alpha = PresentWindow(fade, idle, false).alpha;
+            const auto settled = plan(fade, alpha);
+            if (idle <= hover) {
+                ++fixed;
+                correct &= !settled.intervalMs && !settled.trackCursor;
+                const auto retryAlpha = plan(fade, -1);
+                const auto retryRegion = plan(fade, alpha, true);
+                correct &= retryAlpha.intervalMs == 50 && !retryAlpha.trackCursor &&
+                           retryRegion.intervalMs == 50 && !retryRegion.trackCursor;
+            } else {
+                ++responsive;
+                correct &= settled.intervalMs == 50 && settled.trackCursor &&
+                           plan(fade, PresentWindow(fade, idle, true, hover).alpha).trackCursor;
+            }
+        }
+    }
+    Check(correct && fixed == 5151 && responsive == 5050,
+          L"10201 种透明度组合按有效差异跟踪，固定透明度只在设置失败时重试");
+    settings.holeRadius = 0;
+    Check(!plan(hole, 255).intervalMs && !plan(hole, 255).trackCursor &&
+          plan(hole, 255, true).intervalMs == 50 && !plan(hole, 255, true).trackCursor &&
+          plan(hole, -1).intervalMs == 50, L"半径归零不依赖鼠标清理旧区域，成功后停止刷新");
+    settings.holeRadius = 400;
+    for (int ms = 0; ms <= 120; ++ms) {
+        settings.holeRefreshMs = ms;
+        const auto result = plan(hole, 255, true);
+        correct &= result.trackCursor && result.intervalMs == static_cast<UINT>(std::clamp(ms, 10, 100));
+    }
+    Check(correct, L"恢复圆孔后按用户设置跟随，刷新间隔保留边界限制");
 }
 
 void TestWindowTransitions() {
@@ -1388,7 +1668,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.1-test.1 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -1431,16 +1711,20 @@ int wmain(int argc, wchar_t** argv) {
     TestBrowserLayout();
     TestClientResize();
     TestBrowserBounds();
+    TestControllerUpdates();
     TestSettingsViewport();
     TestSettingsScrolling();
     TestLibrary();
     TestTabCommands();
+    TestTabSelectionSave();
     TestIniTransaction();
     TestNavigationInput();
     TestAsyncGuards();
+    TestWebViewRecovery();
     TestHoleShape();
     TestConfigMigration();
     TestLogStore();
+    TestImmersionRefresh();
     TestWindowTransitions();
     TestHotkeyChanges();
     TestHoldGestures();

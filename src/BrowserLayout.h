@@ -3,6 +3,8 @@
 #include "AppModel.h"
 
 #include <cstdlib>
+#include <optional>
+#include <type_traits>
 
 namespace xiaochuang {
 inline constexpr int kResizeBorderDip = 7;
@@ -113,39 +115,64 @@ inline RECT BrowserContentBounds(RECT client, bool immersive, int border, int ch
     return client;
 }
 
-// Controller calls may dispatch another size message before returning.
-// Keep only the last nested request. A normal resize still applies immediately.
-class BrowserBounds {
+// Controller calls can dispatch another size, hide or restore message. The
+// nested request must supersede even a write which is still in progress.
+template<class T>
+class BrowserProperty {
 public:
     void Reset() {
-        applied_ = pending_ = {};
+        applied_.reset();
+        pending_.reset();
         invalidated_ = true;
     }
 
+    // False asks the outer caller to resample the live state later. In
+    // particular, alternating callbacks must not monopolize the UI thread.
     template<class Send>
-    void Update(const RECT& bounds, const Send& send) {
-        pending_ = bounds;
-        if (busy_) return;
-        while (!IsRectEmpty(&pending_)) {
-            const RECT current = pending_;
-            pending_ = {};
-            if (EqualRect(&current, &applied_)) return;
+    bool Update(const T& value, const Send& send) {
+        if constexpr (std::is_same_v<T, RECT>) {
+            if (IsRectEmpty(&value)) return true;
+        }
+        if (busy_) {
+            pending_ = value;
+            return true;
+        }
+        T current = value;
+        constexpr int maxWrites = 8;
+        for (int i = 0; i < maxWrites; ++i) {
+            if (applied_ && Equal(current, *applied_)) return true;
             busy_ = true;
             invalidated_ = false;
             const bool accepted = send(current);
             busy_ = false;
-            if (invalidated_) continue; // Old monitor/controller cannot satisfy a new request.
-            applied_ = accepted ? current : RECT{};
-            // A synchronous echo must not spin if the controller rejected it.
-            if (EqualRect(&current, &pending_)) pending_ = {};
+            if (!invalidated_) {
+                if (accepted) applied_ = current;
+                else applied_.reset();
+                // An echo of a failed write must never spin synchronously.
+                if (pending_ && Equal(current, *pending_)) pending_.reset();
+            }
+            if (!pending_) return true;
+            current = *pending_;
+            pending_.reset();
         }
+        // A new controller or size can arrive before the rescheduled call.
+        // Discard the intermediate value and make the retry re-sync once.
+        applied_.reset();
+        return false;
     }
 
 private:
-    RECT applied_{}, pending_{};
+    static bool Equal(const T& a, const T& b) {
+        if constexpr (std::is_same_v<T, RECT>) return EqualRect(&a, &b) != FALSE;
+        else return a == b;
+    }
+    std::optional<T> applied_, pending_;
     bool busy_ = false;
     bool invalidated_ = false;
 };
+
+using BrowserBounds = BrowserProperty<RECT>;
+using BrowserVisibility = BrowserProperty<bool>;
 
 inline int FirstVisibleTab(int count, int selected, int slots, int previous) {
     if (slots <= 0 || count <= slots) return 0;
@@ -349,11 +376,16 @@ struct SettingsWheel {
 
     int Request(SettingsViewport& view, int delta, int pixels, bool animate, ULONGLONG now) {
         if (!delta || pixels <= 0) return view.scroll;
+        // Direct input (touchpad or page scrolling) takes over at the
+        // displayed position, never at a previous animation's destination.
+        if (!animate || delta % WHEEL_DELTA) {
+            Cancel();
+            return view.Wheel(delta, pixels);
+        }
         const bool reverse = active && ((target > view.scroll) == (delta > 0));
         const int base = active && !reverse ? target : view.scroll;
         const int next = view.WheelFrom(base, delta, pixels);
-        if (!animate || delta % WHEEL_DELTA || next == view.scroll ||
-            std::abs(next - view.scroll) >= view.Page()) {
+        if (next == view.scroll || std::abs(next - view.scroll) >= view.Page()) {
             Cancel();
             return next;
         }

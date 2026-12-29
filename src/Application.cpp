@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV15Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -820,6 +820,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
             minimized_ = true;
+            if (boundsRetry_.Reset()) KillTimer(window, kBoundsRetryTimerId);
             webViewBounds_.Reset();
             CancelHealthCheck();
             if (state_.settings.useSystemTray && trayIconAdded_) SetHidden(true);
@@ -838,6 +839,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
                 windowModes_.InvalidateHoleGeometry();
                 windowModes_.OnImmersionTimer();
                 windowModes_.RefreshImmersionTimer();
+                recovery_.Resume();
                 ScheduleHealthCheck();
             }
         }
@@ -852,9 +854,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             // here as well moves every child twice during a live drag.
             if (windowModes_.Mode() == WindowMode::ImmersionHole && (moved || sized))
                 windowModes_.InvalidateHoleGeometry();
-            if (webViewController_ && moved) {
-                webViewController_->NotifyParentWindowPositionChanged();
-            }
+            if (moved) NotifyWebViewPosition();
         }
         break;
     case WM_ACTIVATE:
@@ -930,12 +930,30 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         ShowNextBrowserError();
         return 0;
     case kRecreateWebViewMessage:
-        if (webViewRecoveryPending_ && wParam == static_cast<WPARAM>(webViewGeneration_)) RecreateWebView();
+        if (!shuttingDown_ && wParam == static_cast<WPARAM>(webViewGeneration_) &&
+            recovery_.Dispatch(static_cast<UINT_PTR>(lParam), !windowModes_.IsHidden() && !IsIconic(window),
+                               GetTickCount64())) RecreateWebView();
         return 0;
     case kShowRegistrationErrors:
         ShowHotkeyErrors();
         return 0;
     case WM_TIMER:
+        if (wParam == kTabSelectionSaveTimerId) {
+            // WM_EXITSIZEMOVE already saves geometry and selection together.
+            if (windowDragActive_) KillTimer(window, kTabSelectionSaveTimerId);
+            else if (tabSelectionSave_.Ready(GetTickCount64())) SaveConfiguration();
+            return 0;
+        }
+        if (wParam == kBoundsRetryTimerId || wParam == kVisibilityRetryTimerId) {
+            auto& retry = wParam == kBoundsRetryTimerId ? boundsRetry_ : visibilityRetry_;
+            if (!retry.Consume(GetTickCount64())) return 0;
+            KillTimer(window, wParam);
+            if (!shuttingDown_ && !recovery_.Pending()) {
+                if (wParam == kVisibilityRetryTimerId) SyncWebViewVisibility();
+                else if (!windowModes_.IsHidden() && !minimized_) ResizeWebView();
+            }
+            return 0;
+        }
         if (wParam == kTrayRetryTimerId) {
             KillTimer(window, kTrayRetryTimerId);
             RefreshTrayMode();
@@ -1001,14 +1019,27 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
                 CancelHealthCheck();
                 return 0;
             }
-            if (contentProbePending_ && !shuttingDown_ && !webViewRecoveryPending_) {
+            if (contentProbePending_ && !shuttingDown_ && !recovery_.Pending()) {
                 contentProbePending_ = false;
-                ++contentProbeSerial_;
-                lastContentRecoveryTick_ = GetTickCount64();
+                const auto serial = contentProbeSerial_++;
+                const auto now = GetTickCount64();
                 logs_.Write("webview.probe.timeout",
                     "generation=" + std::to_string(webViewGeneration_) +
-                    " serial=" + std::to_string(contentProbeSerial_));
-                RequestWebViewRecovery();
+                    " serial=" + std::to_string(serial));
+                switch (recovery_.OnTimeout(now)) {
+                case WebViewRecovery::Decision::Rebuild:
+                    RequestWebViewRecovery(WebViewRecovery::Cause::Timeout);
+                    break;
+                case WebViewRecovery::Decision::Recheck: {
+                    const UINT remaining = recovery_.Remaining(now);
+                    logs_.Write("webview.probe.deferred", "delay_ms=" + std::to_string(remaining));
+                    ScheduleHealthCheck(remaining);
+                    break;
+                }
+                case WebViewRecovery::Decision::Stop:
+                    logs_.Write("webview.probe.replacement_unresponsive");
+                    break;
+                }
             }
         }
         else if (wParam == kHotkeyRegistrationRetryTimerId) {
@@ -1086,7 +1117,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     }
     case WM_APP + 72:
         if (wParam) NavigateTo(L"file:///" +
-            (config_.Path().parent_path() / L"zoom-smoke.html").generic_wstring(), true);
+            (config_.Path().parent_path() / L"zoom-smoke.html").generic_wstring(), NavigationOrigin::TabSwitch);
         return webViewReady_ && smokeNavigationComplete_ && !waitingForTabContent_;
     case WM_APP + 73:
         RecreateWebView();
@@ -1103,6 +1134,9 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_CLOSE:
         if (settingsWindow_ && IsWindowVisible(settingsWindow_)) SendMessageW(settingsWindow_, WM_CLOSE, 0, 0);
         DestroyWindow(window);
+        return 0;
+    case WM_ENDSESSION:
+        if (wParam && (tabSelectionSave_.Pending() || settingsSaveDeadline_.due)) SaveConfiguration();
         return 0;
     case WM_DESTROY:
         KillTimer(window, kInputFallbackTimerId);
@@ -1574,7 +1608,7 @@ void Application::ShowNextBrowserError() {
 }
 
 void Application::QueuePageAction(int closeIndex, std::wstring url) {
-    if (!navigation_.ReadyForPageEvents() || shuttingDown_ || webViewRecoveryPending_) return;
+    if (!navigation_.ReadyForPageEvents() || shuttingDown_ || recovery_.Pending()) return;
     pendingPageActions_.push_back({webViewGeneration_, navigation_.revision, tabRevision_, closeIndex, std::move(url)});
     if (!PostMessageW(mainWindow_, kDeferredNewTabMessage, 0, 0)) pendingPageActions_.pop_back();
 }
@@ -1611,12 +1645,13 @@ void Application::ConfigureWebViewEvents() {
                 smokeNavigationComplete_ = false;
 #endif
                 UINT64 navigationId = 0;
-                BOOL redirected = FALSE;
+                BOOL redirected = FALSE, initiated = FALSE;
                 wil::unique_cotaskmem_string uri;
                 if (args) {
                     args->get_NavigationId(&navigationId);
                     args->get_IsRedirected(&redirected);
                     if (navigation_.awaitingStart) args->get_Uri(&uri);
+                    else if (!redirected && recovery_.CheckingReplacement()) args->get_IsUserInitiated(&initiated);
                 }
                 const bool alreadyScheduled = (navigation_.awaitingStart || redirected) && healthDeadline_.due;
                 if (!navigation_.Started(navigationId, redirected != FALSE,
@@ -1624,6 +1659,7 @@ void Application::ConfigureWebViewEvents() {
                     logs_.Write("navigation.start.superseded", "id=" + std::to_string(navigationId));
                     return S_OK;
                 }
+                if (initiated) recovery_.Resume();
                 hotkeys_.CancelActiveGesture();
                 if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
                 webTyping_.Reset();
@@ -1796,7 +1832,7 @@ void Application::FinishInitialNavigation() {
     state_.currentTabIndex = std::clamp(state_.currentTabIndex, 0,
         static_cast<int>(state_.tabs.size()) - 1);
     RebuildTabControl();
-    NavigateTo(state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url, false, true);
+    NavigateTo(state_.tabs[static_cast<size_t>(state_.currentTabIndex)].url, NavigationOrigin::Bootstrap);
 }
 
 void Application::LogHostScale() {
@@ -1809,19 +1845,52 @@ void Application::LogHostScale() {
         " raster=" + (available ? std::to_string(scale) : "unknown"));
 }
 
+void Application::NotifyWebViewPosition() {
+    // A preceding bounds/visibility call can dispatch controller teardown.
+    if (shuttingDown_) return;
+    if (const auto current = webViewController_) current->NotifyParentWindowPositionChanged();
+}
+
+void Application::TrackControllerWrite(UINT_PTR timer, std::optional<HRESULT> result, bool completed) {
+    if (completed && !result) return; // No write, or its controller was replaced.
+    auto& retry = timer == kBoundsRetryTimerId ? boundsRetry_ : visibilityRetry_;
+    if (completed && SUCCEEDED(*result)) {
+        if (retry.Reset()) KillTimer(mainWindow_, timer);
+        return;
+    }
+    if (shuttingDown_ || !mainWindow_ || recovery_.Pending()) return;
+    if (timer == kBoundsRetryTimerId && (windowModes_.IsHidden() || minimized_)) return;
+    const UINT delay = retry.Failed(GetTickCount64());
+    if (!delay) return; // Coalesce repeated failures and cap per-drag logging.
+    if (!completed) {
+        logs_.Write("webview.update.deferred", "timer=" + std::to_string(timer) +
+                    " retry_ms=" + std::to_string(delay));
+    } else {
+        logs_.Write(timer == kBoundsRetryTimerId ? "webview.bounds.failed" : "webview.visibility.failed",
+                    "hr=" + std::to_string(*result) + " retry_ms=" + std::to_string(delay));
+    }
+    if (!SetTimer(mainWindow_, timer, delay, nullptr)) {
+        retry.Reset();
+        logs_.Write("webview.update.timer_failed", "timer=" + std::to_string(timer));
+    }
+}
+
 void Application::SyncWebViewVisibility() {
-    if (!webViewController_) return;
+    if (!webViewController_ || shuttingDown_) return;
     const bool visible = ShouldRenderWebView(windowModes_.IsHidden(), minimized_ || IsIconic(mainWindow_),
                                               state_.settings.backgroundMediaHotkeys);
-    if (webViewVisible_ == visible) return;
-    const auto generation = webViewGeneration_;
-    const HRESULT hr = webViewController_->put_IsVisible(visible ? TRUE : FALSE);
-    if (generation != webViewGeneration_) return;
-    if (SUCCEEDED(hr)) webViewVisible_ = visible;
-    else {
-        webViewVisible_.reset();
-        logs_.Write("webview.visibility.failed", "hr=" + std::to_string(hr));
-    }
+    std::optional<HRESULT> lastResult;
+    const bool completed = webViewVisible_.Update(visible, [this, &lastResult](bool target) {
+        lastResult.reset();
+        const auto controller = webViewController_;
+        if (!controller || shuttingDown_) return false;
+        const auto generation = webViewGeneration_;
+        const HRESULT result = controller->put_IsVisible(target ? TRUE : FALSE);
+        if (generation != webViewGeneration_) return false;
+        lastResult = result;
+        return SUCCEEDED(result);
+    });
+    TrackControllerWrite(kVisibilityRetryTimerId, lastResult, completed);
 }
 
 void Application::ResizeWebView(const RECT* knownClient) {
@@ -1832,25 +1901,22 @@ void Application::ResizeWebView(const RECT* knownClient) {
     if (IsRectEmpty(&client)) return;
     const RECT bounds = BrowserContentBounds(client, windowModes_.IsImmersive(),
                                              windowModes_.ContentBorder(), chromeHeight_);
-    webViewBounds_.Update(bounds, [this](const RECT& target) {
+    std::optional<HRESULT> lastResult;
+    const bool completed = webViewBounds_.Update(bounds, [this, &lastResult](const RECT& target) {
+        lastResult.reset();
         const auto controller = webViewController_;
         if (!controller || shuttingDown_ || minimized_) return false;
         const auto generation = webViewGeneration_;
-        const HRESULT result = controller->put_Bounds(target);
+        HRESULT result = controller->put_Bounds(target);
         if (generation != webViewGeneration_) return false;
-        if (FAILED(result)) {
-            logs_.Write("webview.bounds.failed", "hr=" + std::to_string(result));
-            return false;
-        }
 #ifdef XC_VISUAL
-        const HRESULT commit = visualHost_.Resize(target);
-        if (FAILED(commit)) {
-            logs_.Write("webview.visual.resize_failed", "hr=" + std::to_string(commit));
-            return false;
-        }
+        if (SUCCEEDED(result)) result = visualHost_.Resize(target);
+        if (generation != webViewGeneration_) return false;
 #endif
-        return true;
+        lastResult = result;
+        return SUCCEEDED(result);
     });
+    TrackControllerWrite(kBoundsRetryTimerId, lastResult, completed);
 }
 
 void Application::ExecuteScript(const std::wstring& script) {
@@ -2137,30 +2203,32 @@ void Application::HandleProcessFailure(COREWEBVIEW2_PROCESS_FAILED_KIND kind) {
     RequestWebViewRecovery();
 }
 
-void Application::RequestWebViewRecovery() {
-    if (shuttingDown_ || webViewRecoveryPending_ || !mainWindow_) return;
-    webViewRecoveryPending_ = PostMessageW(mainWindow_, kRecreateWebViewMessage, static_cast<WPARAM>(webViewGeneration_), 0) != FALSE;
+void Application::RequestWebViewRecovery(WebViewRecovery::Cause cause) {
+    if (shuttingDown_ || !mainWindow_) return;
+    const bool posted = recovery_.Request(cause, [this](UINT_PTR ticket) {
+        return PostMessageW(mainWindow_, kRecreateWebViewMessage, static_cast<WPARAM>(webViewGeneration_),
+                            static_cast<LPARAM>(ticket)) != FALSE;
+    });
     logs_.Write("webview.recovery.queued",
-        "posted=" + std::to_string(webViewRecoveryPending_ ? 1 : 0) +
+        "posted=" + std::to_string(posted ? 1 : 0) +
         " generation=" + std::to_string(webViewGeneration_));
 }
 
 void Application::CancelHealthCheck() {
+    recovery_.CancelTimeout();
+    if (mainWindow_ && healthDeadline_.due) KillTimer(mainWindow_, kContentHealthTimerId);
+    if (mainWindow_ && probeDeadline_.due) KillTimer(mainWindow_, kContentProbeTimerId);
     healthDeadline_.Cancel();
     probeDeadline_.Cancel();
-    if (mainWindow_) {
-        KillTimer(mainWindow_, kContentHealthTimerId);
-        KillTimer(mainWindow_, kContentProbeTimerId);
-    }
     contentProbePending_ = false;
     ++contentProbeSerial_;
 }
 
-void Application::ScheduleHealthCheck() {
+void Application::ScheduleHealthCheck(UINT retryDelay) {
     CancelHealthCheck();
-    if (!webView_ || !mainWindow_ || shuttingDown_ || webViewRecoveryPending_ ||
+    if (!webView_ || !mainWindow_ || shuttingDown_ || recovery_.Pending() ||
         windowModes_.IsHidden() || IsIconic(mainWindow_)) return;
-    const auto delay = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
+    const UINT delay = retryDelay ? retryDelay : static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
     healthDeadline_.Arm(GetTickCount64(), delay);
     if (!SetTimer(mainWindow_, kContentHealthTimerId, delay, nullptr)) {
         healthDeadline_.Cancel();
@@ -2170,13 +2238,9 @@ void Application::ScheduleHealthCheck() {
 
 void Application::ProbeWebViewResponsiveness() {
     if (shuttingDown_ || !webView_ || windowModes_.IsHidden() || IsIconic(mainWindow_) ||
-        contentProbePending_ || webViewRecoveryPending_) return;
+        contentProbePending_ || recovery_.Pending()) return;
     const ULONGLONG now = GetTickCount64();
-    if (lastContentRecoveryTick_ != 0 && now - lastContentRecoveryTick_ < 60000) {
-        logs_.Write("webview.probe.skipped_cooldown");
-        return;
-    }
-
+    // The cooldown limits rebuilding, not checking the new page for a response.
     const UINT64 generation = webViewGeneration_;
     const UINT64 serial = ++contentProbeSerial_;
     contentProbePending_ = true;
@@ -2195,6 +2259,7 @@ void Application::ProbeWebViewResponsiveness() {
                 if (!shuttingDown_ && generation == webViewGeneration_ &&
                     serial == contentProbeSerial_ && contentProbePending_ &&
                     SUCCEEDED(result)) {
+                    recovery_.Resume();
                     logs_.Write("webview.probe.ok",
                         "generation=" + std::to_string(generation) +
                         " serial=" + std::to_string(serial));
@@ -2217,7 +2282,6 @@ void Application::RecreateWebView() {
     if (shuttingDown_) return;
     logs_.Write("webview.recovery.begin",
         "generation=" + std::to_string(webViewGeneration_));
-    webViewRecoveryPending_ = false;
     hotkeys_.CancelActiveGesture();
     inputGuard_.SetWebTyping(false);
     webTyping_.Reset();
@@ -2229,6 +2293,7 @@ void Application::RecreateWebView() {
 }
 
 void Application::CloseWebView() {
+    recovery_.ClearQueue();
     logs_.Write("webview.close", "generation=" + std::to_string(webViewGeneration_));
 #ifdef XIAOCHUANG_SMOKE_TEST
     smokeNavigationComplete_ = false;
@@ -2257,7 +2322,9 @@ void Application::CloseWebView() {
     }
     webView_.reset();
     webViewController_.reset();
-    webViewVisible_.reset();
+    if (boundsRetry_.Reset()) KillTimer(mainWindow_, kBoundsRetryTimerId);
+    if (visibilityRetry_.Reset()) KillTimer(mainWindow_, kVisibilityRetryTimerId);
+    webViewVisible_.Reset();
     webViewBounds_.Reset();
     webViewEnvironment_.reset();
     webViewReady_ = false;
@@ -2272,7 +2339,8 @@ void Application::CreateNewTab(const std::wstring& url, const std::wstring& titl
     logs_.Write("tabs.created", "count=" + std::to_string(state_.tabs.size()) +
         " activate=" + std::to_string(activate ? 1 : 0));
     RebuildTabControl();
-    if (activate) SwitchTab(static_cast<int>(state_.tabs.size()) - 1);
+    if (activate) ActivateTab(static_cast<int>(state_.tabs.size()) - 1);
+    SaveConfiguration();
 }
 
 void Application::CloseTab(int index) {
@@ -2293,11 +2361,8 @@ void Application::CloseTab(int index) {
         }
     }
     RebuildTabControl();
-    if (closingCurrent) {
-        SwitchTab(state_.currentTabIndex);
-    } else {
-        SaveConfiguration();
-    }
+    if (closingCurrent) ActivateTab(state_.currentTabIndex);
+    SaveConfiguration();
 }
 
 void Application::CloseOtherTabs(int index) {
@@ -2309,7 +2374,8 @@ void Application::CloseOtherTabs(int index) {
     state_.tabs.assign(1, std::move(kept));
     state_.currentTabIndex = 0;
     RebuildTabControl();
-    if (!wasCurrent) SwitchTab(0); else SaveConfiguration();
+    if (!wasCurrent) ActivateTab(0);
+    SaveConfiguration();
 }
 
 void Application::CloseAllTabs() {
@@ -2318,7 +2384,8 @@ void Application::CloseAllTabs() {
                                   state_.settings.homeUrl});
     state_.currentTabIndex = 0;
     RebuildTabControl();
-    SwitchTab(0);
+    ActivateTab(0);
+    SaveConfiguration();
 }
 
 void Application::ReopenTabs() {
@@ -2328,11 +2395,22 @@ void Application::ReopenTabs() {
     const int active = lastClosed_.Restore(state_.tabs, state_.currentTabIndex);
     state_.currentTabIndex = active;
     RebuildTabControl();
-    if (reopenActive) SwitchTab(active);
-    else SaveConfiguration();
+    if (reopenActive) ActivateTab(active);
+    SaveConfiguration();
 }
 
 void Application::SwitchTab(int index) {
+    if (index == state_.currentTabIndex || index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
+    ActivateTab(index);
+    // Don't block every Ctrl+Tab on an atomic file replacement. Timers
+    // never capture a tab index or a stale snapshot of the configuration.
+    if (shuttingDown_) return;
+    const UINT delay = tabSelectionSave_.Schedule(GetTickCount64());
+    if (windowDragActive_) return;
+    if (!delay || !SetTimer(mainWindow_, kTabSelectionSaveTimerId, delay, nullptr)) SaveConfiguration();
+}
+
+void Application::ActivateTab(int index) {
     if (index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
     logs_.Write("tabs.switch", "index=" + std::to_string(index) +
         " count=" + std::to_string(state_.tabs.size()));
@@ -2343,10 +2421,8 @@ void Application::SwitchTab(int index) {
     SyncAddress(true);
     RefreshWindowCaption();
     UpdateBookmarkStar();
-    if (webViewReady_) {
-        NavigateTo(tab.url, true);
-    }
-    SaveConfiguration();
+    if (webViewReady_) NavigateTo(tab.url, NavigationOrigin::TabSwitch);
+    else recovery_.Resume(); // During bootstrap, the model already points at the user's new page.
 }
 
 void Application::UpdateCurrentTabTitle(const std::wstring& title) {
@@ -2699,7 +2775,7 @@ void Application::ShowBookmarkMenu() {
     }
 }
 
-bool Application::NavigateTo(const std::wstring& url, bool switchingTab, bool preserveDraft) {
+bool Application::NavigateTo(const std::wstring& url, NavigationOrigin origin) {
     const std::wstring normalized = NormalizeInputUrl(url);
     if (!IsSupportedWebNavigationUrl(normalized)) {
         logs_.Write("navigation.invalid_address");
@@ -2707,6 +2783,7 @@ bool Application::NavigateTo(const std::wstring& url, bool switchingTab, bool pr
         return false;
     }
     ++fullscreenSerial_;
+    if (origin != NavigationOrigin::Bootstrap) recovery_.Resume();
     CancelHealthCheck();
     if (waitingForTabContent_) EndContentWait();
     if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
@@ -2718,7 +2795,7 @@ bool Application::NavigateTo(const std::wstring& url, bool switchingTab, bool pr
     // During bootstrap the model is authoritative. FinishInitialNavigation
     // will open the latest tab after the bridge has been registered.
     if (webView_ && webViewReady_) {
-        if (switchingTab) {
+        if (origin == NavigationOrigin::TabSwitch) {
             if (windowModes_.IsWebFullscreen()) {
                 ExecuteScript(L"if(document.fullscreenElement) document.exitFullscreen();");
                 windowModes_.LeaveWebFullscreen();
@@ -2743,7 +2820,7 @@ bool Application::NavigateTo(const std::wstring& url, bool switchingTab, bool pr
     }
     // Retain the previous tab URL and the editable draft if Navigate rejects
     // the request synchronously. Esc can then restore the actual page.
-    if (!preserveDraft) editingAddress_ = false;
+    if (origin != NavigationOrigin::Bootstrap) editingAddress_ = false;
     UpdateCurrentTabUrl(normalized);
     return true;
 }
@@ -2798,23 +2875,24 @@ void Application::SetHidden(bool hidden) {
     if (hidden && state_.settings.autoPauseOnHide) {
         ExecuteScript(MediaBridge::CommandScript(MediaCommand::Pause));
     }
-    if (hidden) CancelHealthCheck();
-    else webViewBounds_.Reset();
+    if (hidden) {
+        CancelHealthCheck();
+        if (boundsRetry_.Reset()) KillTimer(mainWindow_, kBoundsRetryTimerId);
+    } else webViewBounds_.Reset();
     windowModes_.SetHidden(hidden);
     if (hidden) SyncWebViewVisibility();
     else {
         minimized_ = IsIconic(mainWindow_) != FALSE;
         ApplyPendingFullscreenFit();
+        recovery_.Resume();
         ScheduleHealthCheck();
     }
     state_.windowHidden = hidden;
     LogWindowState("window.visibility.changed", "hidden=" + std::to_string(hidden ? 1 : 0));
     if (!hidden) {
         ResizeWebView();
-        if (webViewController_) {
-            SyncWebViewVisibility();
-            webViewController_->NotifyParentWindowPositionChanged();
-        }
+        SyncWebViewVisibility();
+        NotifyWebViewPosition();
         RedrawWindow(mainWindow_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
     }
     RefreshHotkeys();
@@ -2932,7 +3010,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.1-test.1");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -2993,11 +3071,9 @@ void Application::RestoreFromUserAction() {
     if (!wasHidden) windowModes_.ReassertTopmost();
     SetForegroundWindow(mainWindow_);
     if (wasHidden) return; // SetHidden already synchronized and invalidated the view.
-    if (webViewController_) {
-        ResizeWebView();
-        SyncWebViewVisibility();
-        webViewController_->NotifyParentWindowPositionChanged();
-    }
+    ResizeWebView();
+    SyncWebViewVisibility();
+    NotifyWebViewPosition();
     RedrawWindow(mainWindow_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
 }
 
@@ -3078,9 +3154,7 @@ LRESULT CALLBACK Application::SupportWindowProc(HWND window, UINT message, WPARA
         RECT r{};
         GetClientRect(window, &r);
         const auto font = app->FontForDpi(GetDpiForWindow(window), true);
-        app->theme_.PaintBuffered(dc, r.right, r.bottom, [&](HDC target) {
-            app->supportCodes_.Draw(app->instance_, app->theme_, target, r.right, r.bottom, font);
-        });
+        app->supportCodes_.Draw(app->instance_, app->theme_, dc, r.right, r.bottom, font);
         EndPaint(window, &ps);
         return 0;
     }
@@ -3356,7 +3430,7 @@ bool Application::CreateSettingsControls(HWND owner) {
         return button;
     };
     settingsControls_.diagnostics = action(kLogMenuLabel, SettingsDiagnostics, 0, 172);
-    action(L"关于 v1.5", SettingsAbout, 182, 140);
+    action(L"关于 v1.5.1", SettingsAbout, 182, 140);
     action(L"GitHub 主页", SettingsRepository, 332, 172);
     action(L"赞赏", SettingsSupport, 514, 128);
     y += Scale(58);
@@ -3449,8 +3523,6 @@ void Application::ReadSettingsControls() {
             " days=" + std::to_string(state_.settings.logRetentionDays));
         logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
     }
-    KillTimer(settingsWindow_, kSettingsSaveTimerId);
-    settingsSavePending_ = false;
     SaveConfiguration();
     // WebView COM calls may pump new UI messages. Finish native controls and
     // persistence first so a subsequent edit cannot be overwritten by this one.
@@ -3671,7 +3743,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5\n\n"
+                L"小窗浏览器 v1.5.1-test.1\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -3703,8 +3775,9 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             updatingSettingsControls_ = false;
             state_.settings.autoHideOpacityPercent = value;
             windowModes_.RefreshVisualState();
-            settingsSavePending_ = SetTimer(window, kSettingsSaveTimerId, 250, nullptr) != 0;
-            if (!settingsSavePending_) SaveConfiguration();
+            constexpr UINT delay = 250;
+            settingsSaveDeadline_.Arm(GetTickCount64(), delay);
+            if (!SetTimer(window, kSettingsSaveTimerId, delay, nullptr)) SaveConfiguration();
         }
         return 0;
     case WM_TIMER:
@@ -3717,14 +3790,12 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             return 0;
         }
         if (wParam == kStatsTimerId) {
-            if (statsDeadline_.due && GetTickCount64() >= statsDeadline_.due)
+            if (statsDeadline_.Ready(GetTickCount64()))
                 SetVideoSnapshot(L"视频统计读取超时", "result=timeout", L"读取超时");
             return 0;
         }
         if (wParam == kSettingsSaveTimerId) {
-            KillTimer(window, kSettingsSaveTimerId);
-            if (settingsSavePending_) SaveConfiguration();
-            settingsSavePending_ = false;
+            if (settingsSaveDeadline_.Ready(GetTickCount64())) SaveConfiguration();
             return 0;
         }
         break;
@@ -3815,9 +3886,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         LogFeedback(nullptr);
         CancelHotkeyCapture();
         ReadSettingsControls();
-        KillTimer(window, kSettingsSaveTimerId);
-        if (settingsSavePending_) SaveConfiguration();
-        settingsSavePending_ = false;
+        if (settingsSaveDeadline_.due) SaveConfiguration();
         ShowWindow(window, SW_HIDE);
         return 0;
     case WM_DESTROY:
@@ -4308,6 +4377,12 @@ void Application::ToggleMaximizedLogged(const char* reason) {
 
 void Application::SaveConfiguration() {
     if (!mainWindow_ || shuttingDown_) return;
+    // A full snapshot includes both the current tab and the opacity slider.
+    if (tabSelectionSave_.Cancel()) KillTimer(mainWindow_, kTabSelectionSaveTimerId);
+    if (settingsSaveDeadline_.due) {
+        settingsSaveDeadline_.Cancel();
+        if (settingsWindow_) KillTimer(settingsWindow_, kSettingsSaveTimerId);
+    }
     windowModes_.UpdateNormalRectFromWindow();
     state_.session.normalRect = windowModes_.NormalRect();
     state_.session.maximized = windowModes_.RestoreMaximized();
@@ -4385,7 +4460,7 @@ void Application::ApplyPreset(const Preset& preset) {
         state_.currentTabIndex = std::clamp(preset.activeTab, 0,
             static_cast<int>(state_.tabs.size()) - 1);
         RebuildTabControl();
-        SwitchTab(state_.currentTabIndex);
+        ActivateTab(state_.currentTabIndex);
     } else if (!preset.currentUrl.empty()) {
         NavigateTo(preset.currentUrl);
     }

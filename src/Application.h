@@ -133,12 +133,16 @@ private:
     static constexpr UINT_PTR kStatsTimerId = 4411;
     static constexpr UINT_PTR kSettingsScrollTimerId = 4412;
     static constexpr UINT_PTR kLogFeedbackTimerId = 4413;
+    static constexpr UINT_PTR kBoundsRetryTimerId = 4414;
+    static constexpr UINT_PTR kVisibilityRetryTimerId = 4415;
+    static constexpr UINT_PTR kTabSelectionSaveTimerId = 4416;
     static constexpr UINT_PTR kReturnFocusTimer = 14801;
     static_assert([] {
         constexpr UINT_PTR timers[] = {kHotkeyHoldTimerId, kImmersionTimerId, kInputFallbackTimerId,
             kSettingsSaveTimerId, kInputDebounceTimerId, kContentWaitTimerId, kHotkeyRegistrationRetryTimerId,
             kContentProbeTimerId, kContentHealthTimerId, kTrayRetryTimerId, kStatsTimerId, kSettingsScrollTimerId,
-            kLogFeedbackTimerId, kReturnFocusTimer};
+            kLogFeedbackTimerId, kBoundsRetryTimerId, kVisibilityRetryTimerId,
+            kTabSelectionSaveTimerId, kReturnFocusTimer};
         for (size_t i = 0; i < std::size(timers); ++i)
             for (size_t j = i + 1; j < std::size(timers); ++j)
                 if (timers[i] == timers[j]) return false;
@@ -181,8 +185,11 @@ private:
     void FinishInitialNavigation();
     void ResizeWebView(const RECT* knownClient = nullptr);
     void SyncWebViewVisibility();
+    void NotifyWebViewPosition();
     void LogHostScale();
-    std::optional<bool> webViewVisible_;
+    void TrackControllerWrite(UINT_PTR timer, std::optional<HRESULT> result, bool completed);
+    ControllerRetry boundsRetry_, visibilityRetry_;
+    BrowserVisibility webViewVisible_;
     BrowserBounds webViewBounds_;
     ULONGLONG environmentStarted_ = 0;
     void ExecuteScript(const std::wstring& script);
@@ -208,7 +215,7 @@ private:
     std::optional<PendingVideoFit> pendingVideoFit_;
     void HandleProcessFailure(COREWEBVIEW2_PROCESS_FAILED_KIND kind);
     void RecreateWebView();
-    void RequestWebViewRecovery();
+    void RequestWebViewRecovery(WebViewRecovery::Cause cause = WebViewRecovery::Cause::Required);
     void ProbeWebViewResponsiveness();
     void OpenLogFolder();
     void CloseWebView();
@@ -218,6 +225,8 @@ private:
     void CloseOtherTabs(int index);
     void CloseAllTabs();
     void SwitchTab(int index);
+    void ActivateTab(int index);
+    TabSelectionSave tabSelectionSave_;
     void UpdateCurrentTabTitle(const std::wstring& title);
     void UpdateCurrentTabUrl(const std::wstring& url);
     void RebuildTabControl();
@@ -241,7 +250,8 @@ private:
     void UpdateBookmarkStar();
     void ToggleCurrentBookmark();
     void ShowBookmarkMenu();
-    bool NavigateTo(const std::wstring& url, bool switchingTab = false, bool preserveDraft = false);
+    enum class NavigationOrigin { User, TabSwitch, Bootstrap };
+    bool NavigateTo(const std::wstring& url, NavigationOrigin origin = NavigationOrigin::User);
     void BeginContentWait();
     void EndContentWait();
     void ToggleHidden();
@@ -371,7 +381,7 @@ private:
     UINT64 nextFrameId_ = 0;
     bool hotkeysStarted_ = false;
     bool inputGuardStarted_ = false;
-    bool webViewRecoveryPending_ = false;
+    WebViewRecovery recovery_;
 #ifdef XC_VISUAL
     VisualHost visualHost_;
 #endif
@@ -458,7 +468,6 @@ private:
     bool waitingForTabContent_ = false;
     bool contentProbePending_ = false;
     UINT64 contentProbeSerial_ = 0;
-    ULONGLONG lastContentRecoveryTick_ = 0;
     bool minimized_ = false;
     NavigationTracker navigation_;
     UINT_PTR tabRevision_ = 1;
@@ -477,7 +486,7 @@ private:
     OneShotDeadline waitDeadline_, healthDeadline_, probeDeadline_;
     UINT64 fullscreenSerial_ = 0;
     void CancelHealthCheck();
-    void ScheduleHealthCheck();
+    void ScheduleHealthCheck(UINT retryDelay = 0);
     ULONGLONG contentWaitStartedAt_ = 0;
     struct Placement {
         HWND window = nullptr;
@@ -512,7 +521,7 @@ private:
     UINT settingsLayoutDpi_ = 96;
     int settingsBaseHeight_ = 0;
     bool settingsLayoutBusy_ = false;
-    bool settingsSavePending_ = false;
+    OneShotDeadline settingsSaveDeadline_;
 
     struct LibraryPositions {
         UINT dpi = 0;

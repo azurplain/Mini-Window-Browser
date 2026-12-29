@@ -54,7 +54,7 @@ std::string HostLogFields(bool configured, bool ready, std::wstring_view runtime
     const auto mode = [](RenderMode m) {
         return m == RenderMode::SoftwareCompatibility ? "software" : "auto_gpu";
     };
-    std::string fields = std::string("version=1.5 request=") + kHostRequest;
+    std::string fields = std::string("version=1.5.1-test.1 request=") + kHostRequest;
     fields += configured ? " configured=1" : " configured=0";
     fields += " actual=unknown";
     fields += ready ? " ready=1" : " ready=0";
@@ -112,7 +112,7 @@ std::wstring BuildSystemDiagnostics(const AppState& state,
     }
     const auto runtime = RuntimeVersionNumber(webViewVersion);
     std::wostringstream output;
-    output << L"Mini Window Browser 1.5\r\n"
+    output << L"Mini Window Browser 1.5.1-test.1\r\n"
            << L"Windows: " << version.dwMajorVersion << L'.' << version.dwMinorVersion
            << L" build " << version.dwBuildNumber << L"\r\n"
            << L"HAGS: " << HagsState() << L"\r\n"

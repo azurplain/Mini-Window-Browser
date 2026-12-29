@@ -83,6 +83,7 @@ private:
     bool webFullscreen_ = false;
     double webFullscreenAspect_ = 0.0;
     POINT lastCursor_{LONG_MIN, LONG_MIN};
+    int lastHoleRadius_ = -1;
     bool hoverCandidate_ = false;
     bool hoverApplied_ = false;
     ULONGLONG hoverCandidateSince_ = 0;

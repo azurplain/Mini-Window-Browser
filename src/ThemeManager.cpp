@@ -51,7 +51,7 @@ PaintSurface::~PaintSurface() {
 }
 
 HDC PaintSurface::Reserve(int width, int height) {
-    if (width <= 0 || height <= 0 || width > 32768 || height > 1024) return nullptr;
+    if (width <= 0 || height <= 0 || width > 32768 || height > 2048) return nullptr;
     if (bitmap_ && width <= width_ && height <= height_) return dc_;
     if (!dc_) dc_ = CreateCompatibleDC(nullptr);
     if (!dc_) return nullptr;
@@ -60,6 +60,8 @@ HDC PaintSurface::Reserve(int width, int height) {
     header.biSize = sizeof(header);
     header.biWidth = std::max(width_, width);
     header.biHeight = -std::max(height_, height);
+    // Permit tall high-DPI panels without increasing the previous pixel cap.
+    if (header.biWidth > (32768 * 1024) / -header.biHeight) return nullptr;
     header.biPlanes = 1;
     header.biBitCount = 32;
     header.biCompression = BI_RGB;

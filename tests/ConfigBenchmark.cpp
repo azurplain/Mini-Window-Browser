@@ -1,5 +1,8 @@
 // Isolated, synthetic round trips. No profile, window or WebView is opened.
 #include "../src/ConfigStore.h"
+#include "../src/CoreLogic.h"
+#include <fstream>
+#include <iterator>
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -42,6 +45,49 @@ int RunConfigBenchmark() {
         std::sort(saves.begin(),saves.end()); std::sort(loads.begin(),loads.end());
         std::cout<<"tabs="<<tabs<<" bookmarks="<<bookmarks<<" presets="<<presets
             <<" median_us(7) save="<<saves[3]<<" load="<<loads[3]<<" bytes="<<std::filesystem::file_size(file)<<std::endl;
+        if (n == 2) {
+            // Replay identical synthetic selection times. Measure only actual
+            // ConfigStore calls; no sleeping, UI or WebView navigation.
+            const auto readBytes = [&]() {
+                std::ifstream input(file, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(input), {});
+            };
+            std::string reference;
+            for (bool batch : {false, true}) {
+                state.currentTabIndex = 0;
+                if (!store.Save(state, state.session.normalRect, false)) return 8;
+                TabSelectionSave pending;
+                int calls = 0;
+                long long cost = 0;
+                const auto save = [&]() {
+                    pending.Cancel();
+                    const auto begin = steady_clock::now();
+                    const bool saved = store.Save(state, state.session.normalRect, false);
+                    cost += duration_cast<microseconds>(steady_clock::now() - begin).count();
+                    ++calls;
+                    return saved;
+                };
+                for (int i = 1; i <= 24; ++i) {
+                    const ULONGLONG now = static_cast<ULONGLONG>(i) * 40;
+                    if (pending.Ready(now) && !save()) return 9;
+                    state.currentTabIndex = i;
+                    if ((!batch || !pending.Schedule(now)) && !save()) return 10;
+                }
+                if (pending.Ready(2000) && !save()) return 11;
+                AppState restored;
+                if (!store.Load(restored) || restored.currentTabIndex != 24 ||
+                    restored.tabs.size() != 30 || restored.bookmarks.size() != 250 ||
+                    restored.presets.size() != 5) return 12;
+                const auto snapshot = readBytes();
+                if (snapshot.empty() || calls != (batch ? 2 : 24)) return 13;
+                if (!batch) reference = snapshot;
+                if (reference != snapshot) return 14;
+                std::cout << "tab_switches=24 interval_ms=40 batch=" << batch << " saves=" << calls
+                          << " save_total_us=" << cost << " bytes=" << snapshot.size()
+                          << " restored_active=" << restored.currentTabIndex << '\n';
+            }
+            std::cout << "selection_snapshots_equal=1\n";
+        }
     }
     AppState state;
     state.tabs.push_back({L"长链接 \U0001F642", L"https://example.org/" + std::wstring(8192, L'a')});

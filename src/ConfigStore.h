@@ -3,6 +3,8 @@
 #include "AppModel.h"
 
 #include <filesystem>
+#include <future>
+#include <optional>
 
 namespace xiaochuang {
 
@@ -17,6 +19,33 @@ public:
 private:
     std::filesystem::path path_;
     mutable bool loadFailed_ = false;
+};
+
+// UI-thread owner. Only an independent copy of the model reaches the I/O worker.
+// A short, file-backed marker covers a process kill before the INI is replaced.
+class SessionWriter {
+public:
+    explicit SessionWriter(const ConfigStore& store) : store_(store) {}
+    ~SessionWriter();
+    SessionWriter(const SessionWriter&) = delete;
+    SessionWriter& operator=(const SessionWriter&) = delete;
+
+    bool Open(AppState& state);
+    bool Remember(int index);
+    bool Busy() const;
+    bool Submit(const AppState& state, HWND target, UINT message);
+    std::optional<bool> Complete(UINT_PTR ticket);
+    bool SaveNow(const AppState& state);
+    void Drain();
+
+private:
+    struct Marker;
+    const ConfigStore& store_;
+    Marker* marker_ = nullptr;
+    std::future<bool> pending_;
+    UINT_PTR ticket_ = 0;
+    int submitted_ = -1;
+    void Committed(bool success);
 };
 
 std::wstring NormalizeInputUrl(const std::wstring& input);

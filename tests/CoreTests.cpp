@@ -530,6 +530,122 @@ void TestSettingsScrolling() {
               << " row_layouts=" << controlLayouts << std::endl;
 }
 
+std::filesystem::path SelectionTestDir(DWORD pid) {
+    return std::filesystem::temp_directory_path() / (L"XcSelection-" + std::to_wstring(pid));
+}
+
+int SelectionCrashChild(bool overlap) {
+    using namespace xiaochuang;
+    const auto dir = SelectionTestDir(GetCurrentProcessId());
+    if (!std::filesystem::create_directory(dir)) return 1;
+    AppState model;
+    model.tabs = {{L"A", L"https://example.org/a"}, {L"B", L"https://example.org/b"},
+                  {L"C", L"https://example.org/c"}};
+    ConfigStore store(dir / L"config.ini");
+    SessionWriter writer(store);
+    if (!writer.Open(model) || !writer.SaveNow(model)) return 2;
+    if (overlap) {
+        model.currentTabIndex = 1;
+        model.tabs[0].url += L"/changed";
+        if (!writer.Remember(1) || !writer.Submit(model, nullptr, 0)) return 3;
+    }
+    if (!writer.Remember(2)) return 4;
+    // No destructors, timer, flush or WM_DESTROY.
+    TerminateProcess(GetCurrentProcess(), 73);
+    return 5;
+}
+
+void TestSelectionPersistence() {
+    using namespace xiaochuang;
+    namespace fs = std::filesystem;
+    for (bool overlap : {false, true}) {
+        wchar_t exe[32768]{};
+        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        std::wstring cmd = overlap ? L"tests --kill-inflight" : L"tests --kill-selection";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION child{};
+        const bool started = CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                           nullptr, nullptr, &startup, &child) != 0;
+        Check(started, L"创建独立的无窗口强制退出测试进程");
+        if (!started) continue;
+        CloseHandle(child.hThread);
+        DWORD code = 0;
+        if (WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
+        CloseHandle(child.hProcess);
+        Check(code == 73, L"子进程已在正常保存前终止");
+        if (code != 73) continue;
+        const auto dir = SelectionTestDir(child.dwProcessId);
+        const auto path = dir / L"config.ini";
+        ConfigStore store(path);
+        AppState restored;
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && restored.currentTabIndex != 2 && writer.Open(restored) &&
+                  restored.currentTabIndex == 2 && restored.tabs.size() == 3,
+                  overlap ? L"后台写入时强制终止后恢复最新位置" : L"计时器触发前强制终止后恢复最新位置");
+            if (restored.tabs.size() != 3) return;
+            restored.currentTabIndex = 1;
+            Check(writer.Remember(1) && writer.Submit(restored, nullptr, 0) &&
+                  !writer.Complete(0).has_value(), L"后台保存不会错误消费旧完成通知");
+            restored.currentTabIndex = 0;
+            writer.Remember(0);
+            Check(writer.Complete(1).value_or(false), L"后台提交成功");
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && restored.currentTabIndex == 1 && writer.Open(restored) &&
+                  restored.currentTabIndex == 0, L"旧写入完成不清除下一次选择");
+            Check(writer.Submit(restored, nullptr, 0), L"提交退出前的后台快照");
+            const auto until = GetTickCount64() + 5000;
+            while (writer.Busy() && GetTickCount64() < until) Sleep(1);
+            Check(!writer.Busy() && writer.Submit(restored, nullptr, 0) &&
+                  !writer.Complete(1).has_value(), L"上一笔已经写完但通知尚未派发时仍可接收新快照");
+            restored.tabs.pop_back();
+            restored.currentTabIndex = 1;
+            Check(writer.SaveNow(restored) && !writer.Complete(2).has_value(),
+                  L"退出与结构变更等待旧快照完成，延迟通知失效");
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && writer.Open(restored) && restored.currentTabIndex == 1 &&
+                  restored.tabs.size() == 2, L"最终完整保存不被旧快照覆盖");
+            writer.Remember(0);
+            restored.tabs[0].url += L"/edited";
+            Check(store.Save(restored, restored.session.normalRect, false), L"外部修改标签列表");
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && writer.Open(restored) && restored.currentTabIndex == 1,
+                  L"标签顺序或内容不匹配时忽略恢复记录");
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && writer.Open(restored), L"重新打开临时记录");
+            HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            restored.currentTabIndex = 0;
+            Check(lock != INVALID_HANDLE_VALUE && writer.Remember(0) &&
+                  writer.Submit(restored, nullptr, 0) && !writer.Complete(1).value_or(true),
+                  L"配置被占用时异步失败会明确报告");
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && restored.currentTabIndex == 1 &&
+                  writer.Open(restored) && restored.currentTabIndex == 0 && writer.SaveNow(restored),
+                  L"后台失败保留原配置与最新选择，解除占用后可重新保存");
+        }
+        const auto marker = dir / L"config.ini.selection";
+        std::ofstream(marker, std::ios::binary | std::ios::trunc) << "foreign data";
+        {
+            SessionWriter writer(store);
+            Check(!writer.Open(restored) && !writer.Remember(1) && writer.SaveNow(restored) &&
+                  fs::file_size(marker) == 12, L"异常记录不会被覆盖，回退同步保存");
+        }
+        fs::remove_all(dir);
+    }
+}
+
 void TestTabSelectionSave() {
     using namespace xiaochuang;
     OneShotDeadline slider;
@@ -1668,7 +1784,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.1-test.1 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.1 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -1686,6 +1802,12 @@ void TestScriptResultDecoding() {
 int RunConfigBenchmark();
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"--selection-only") {
+        TestSelectionPersistence();
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::wstring(argv[1]) == L"--kill-selection") return SelectionCrashChild(false);
+    if (argc == 2 && std::wstring(argv[1]) == L"--kill-inflight") return SelectionCrashChild(true);
     if (argc == 2 && std::wstring(argv[1]) == L"--benchmark-config") return RunConfigBenchmark();
     if (argc == 2 && std::wstring(argv[1]) == L"--media-scripts") {
         // Export exactly the generated JavaScript, including the C++ command
@@ -1716,6 +1838,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSettingsScrolling();
     TestLibrary();
     TestTabCommands();
+    TestSelectionPersistence();
     TestTabSelectionSave();
     TestIniTransaction();
     TestNavigationInput();

@@ -87,6 +87,28 @@ int RunConfigBenchmark() {
                           << " restored_active=" << restored.currentTabIndex << '\n';
             }
             std::cout << "selection_snapshots_equal=1\n";
+            {
+                SessionWriter writer(store);
+                if (!writer.Open(state)) return 15;
+                std::vector<long long> submission, completion;
+                for (UINT_PTR cycle = 1; cycle <= 15; ++cycle) {
+                    state.currentTabIndex = static_cast<int>(cycle);
+                    const auto start = steady_clock::now();
+                    if (!writer.Remember(state.currentTabIndex) || !writer.Submit(state, nullptr, 0)) return 16;
+                    const auto submitted = steady_clock::now();
+                    if (!writer.Complete(cycle).value_or(false)) return 17;
+                    const auto done = steady_clock::now();
+                    submission.push_back(duration_cast<microseconds>(submitted - start).count());
+                    completion.push_back(duration_cast<microseconds>(done - start).count());
+                    AppState restored;
+                    if (!store.Load(restored) || restored.currentTabIndex != state.currentTabIndex) return 18;
+                }
+                std::sort(submission.begin(), submission.end());
+                std::sort(completion.begin(), completion.end());
+                std::cout << "async_rounds=15 median_submit_us=" << submission[7]
+                          << " median_complete_us=" << completion[7] << '\n';
+            }
+            std::filesystem::remove(root / L"config.ini.selection");
         }
     }
     AppState state;

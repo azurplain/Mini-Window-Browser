@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Test1Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-test.1-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -316,6 +316,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
 
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     configError_ = !config_.Load(state_);
+    if (!configError_ && !sessionWriter_.Open(state_)) logs_.Write("config.selection.sync_fallback");
     if (configError_) logs_.Write("config.load.failed", "writes_disabled=1");
     logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
 #if defined(XC_VISUAL)
@@ -400,6 +401,7 @@ void Application::Shutdown() {
     if (shuttingDown_) return;
     logs_.Write("application.shutdown", "tabs=" + std::to_string(state_.tabs.size()));
     shuttingDown_ = true;
+    sessionWriter_.Drain();
     hotkeys_.Stop();
     inputGuard_.Stop();
     windowModes_.Shutdown();
@@ -929,6 +931,9 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case kBrowserErrorMessage:
         ShowNextBrowserError();
         return 0;
+    case kSelectionSaved:
+        if (const auto saved = sessionWriter_.Complete(wParam)) ReportConfigSave(*saved);
+        return 0;
     case kRecreateWebViewMessage:
         if (!shuttingDown_ && wParam == static_cast<WPARAM>(webViewGeneration_) &&
             recovery_.Dispatch(static_cast<UINT_PTR>(lParam), !windowModes_.IsHidden() && !IsIconic(window),
@@ -941,7 +946,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         if (wParam == kTabSelectionSaveTimerId) {
             // WM_EXITSIZEMOVE already saves geometry and selection together.
             if (windowDragActive_) KillTimer(window, kTabSelectionSaveTimerId);
-            else if (tabSelectionSave_.Ready(GetTickCount64())) SaveConfiguration();
+            else if (tabSelectionSave_.Ready(GetTickCount64())) SaveConfiguration(true);
             return 0;
         }
         if (wParam == kBoundsRetryTimerId || wParam == kVisibilityRetryTimerId) {
@@ -1136,7 +1141,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         DestroyWindow(window);
         return 0;
     case WM_ENDSESSION:
-        if (wParam && (tabSelectionSave_.Pending() || settingsSaveDeadline_.due)) SaveConfiguration();
+        if (wParam) SaveConfiguration();
         return 0;
     case WM_DESTROY:
         KillTimer(window, kInputFallbackTimerId);
@@ -2401,13 +2406,15 @@ void Application::ReopenTabs() {
 
 void Application::SwitchTab(int index) {
     if (index == state_.currentTabIndex || index < 0 || index >= static_cast<int>(state_.tabs.size())) return;
+    const bool recorded = sessionWriter_.Remember(index);
     ActivateTab(index);
     // Don't block every Ctrl+Tab on an atomic file replacement. Timers
     // never capture a tab index or a stale snapshot of the configuration.
     if (shuttingDown_) return;
+    if (!recorded) { SaveConfiguration(); return; }
     const UINT delay = tabSelectionSave_.Schedule(GetTickCount64());
     if (windowDragActive_) return;
-    if (!delay || !SetTimer(mainWindow_, kTabSelectionSaveTimerId, delay, nullptr)) SaveConfiguration();
+    if (!delay || !SetTimer(mainWindow_, kTabSelectionSaveTimerId, delay, nullptr)) SaveConfiguration(true);
 }
 
 void Application::ActivateTab(int index) {
@@ -3010,7 +3017,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.1-test.1");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.1");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -3743,7 +3750,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5.1-test.1\n\n"
+                L"小窗浏览器 v1.5.1\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -4375,8 +4382,12 @@ void Application::ToggleMaximizedLogged(const char* reason) {
         " previous_normal=" + RectLog(prior));
 }
 
-void Application::SaveConfiguration() {
+void Application::SaveConfiguration(bool background) {
     if (!mainWindow_ || shuttingDown_) return;
+    // Slow storage must not turn the next tab switch into a blocking join.
+    // Leave its deadline armed and retry with the newest model.
+    if (background && sessionWriter_.Busy() &&
+        SetTimer(mainWindow_, kTabSelectionSaveTimerId, 100, nullptr)) return;
     // A full snapshot includes both the current tab and the opacity slider.
     if (tabSelectionSave_.Cancel()) KillTimer(mainWindow_, kTabSelectionSaveTimerId);
     if (settingsSaveDeadline_.due) {
@@ -4387,7 +4398,11 @@ void Application::SaveConfiguration() {
     state_.session.normalRect = windowModes_.NormalRect();
     state_.session.maximized = windowModes_.RestoreMaximized();
     state_.session.activeTab = state_.currentTabIndex;
-    const bool success = config_.Save(state_, state_.session.normalRect, state_.session.maximized);
+    if (background && sessionWriter_.Submit(state_, mainWindow_, kSelectionSaved)) return;
+    ReportConfigSave(sessionWriter_.SaveNow(state_));
+}
+
+void Application::ReportConfigSave(bool success) {
     const bool failed = !success;
     if (configError_ != failed) {
         configError_ = failed;

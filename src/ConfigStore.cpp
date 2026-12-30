@@ -4,6 +4,7 @@
 
 #include <shlwapi.h>
 
+#include <chrono>
 #include <cwchar>
 #include <cwctype>
 #include <sstream>
@@ -106,6 +107,139 @@ RECT MakeRect(int x, int y, int width, int height) {
 }
 
 } // namespace
+
+// The marker contains no URLs or titles. Bind a selection to the ordered
+// tab set on disk. During an atomic file replacement either set may be live.
+struct SessionWriter::Marker {
+    LONG64 magic;
+    LONG64 disk;
+    LONG64 writing;
+    LONG64 selection;
+
+    static LONG64 Identity(const AppState& state) {
+        UINT64 value = 14695981039346656037ULL;
+        for (const auto& tab : state.tabs) {
+            for (const wchar_t ch : tab.url) value = (value ^ ch) * 1099511628211ULL;
+            value *= 1099511628211ULL; // NUL separator
+        }
+        return static_cast<LONG64>(value | 1);
+    }
+
+    static LONG64 Encode(int index) {
+        const auto n = static_cast<UINT32>(index);
+        return static_cast<LONG64>(((static_cast<UINT64>(n) ^ 0xffffffffULL) << 32) | n);
+    }
+};
+
+SessionWriter::~SessionWriter() {
+    Drain();
+    if (marker_) UnmapViewOfFile(marker_);
+}
+
+bool SessionWriter::Open(AppState& state) {
+    if (marker_) return false;
+    constexpr LONG64 magic = 0x584353454C303031LL;
+    auto path = store_.Path();
+    path += L".selection";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                    OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool fresh = GetLastError() != ERROR_ALREADY_EXISTS;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool safe = GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && info.nNumberOfLinks == 1 &&
+        !info.nFileSizeHigh && (fresh || info.nFileSizeLow == sizeof(Marker));
+    HANDLE mapping = safe ? CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, sizeof(Marker), nullptr) : nullptr;
+    CloseHandle(file);
+    if (!mapping) return false;
+    auto view = static_cast<Marker*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Marker)));
+    CloseHandle(mapping);
+    if (!view) return false;
+    if (!fresh && view->magic != magic) {
+        UnmapViewOfFile(view);
+        return false;
+    }
+    marker_ = view;
+    const auto id = Marker::Identity(state);
+    const auto index = static_cast<UINT32>(view->selection);
+    if (!fresh && (id == view->disk || id == view->writing) &&
+        index < state.tabs.size() && Marker::Encode(static_cast<int>(index)) == view->selection) {
+        state.currentTabIndex = state.session.activeTab = static_cast<int>(index);
+    } else {
+        InterlockedExchange64(&view->selection, 0);
+    }
+    InterlockedExchange64(&view->disk, id);
+    InterlockedExchange64(&view->writing, 0);
+    view->magic = magic;
+    return true;
+}
+
+bool SessionWriter::Remember(int index) {
+    if (!marker_ || index < 0) return false;
+    InterlockedExchange64(&marker_->selection, Marker::Encode(index));
+    return true;
+}
+
+bool SessionWriter::Busy() const {
+    return pending_.valid() && pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+bool SessionWriter::Submit(const AppState& state, HWND target, UINT message) {
+    if (Busy()) return false;
+    Drain(); // A completed notification may still be queued.
+
+    submitted_ = state.currentTabIndex;
+    if (marker_) InterlockedExchange64(&marker_->writing, Marker::Identity(state));
+    try {
+        pending_ = std::async(std::launch::async,
+            [store = store_, snapshot = state, target, message, ticket = ++ticket_] {
+                bool saved = false;
+                try {
+                    saved = store.Save(snapshot, snapshot.session.normalRect, snapshot.session.maximized);
+                } catch (...) { saved = false; }
+                if (target) PostMessageW(target, message, ticket, 0);
+                return saved;
+            });
+        return true;
+    } catch (...) {
+        Committed(false);
+        return false;
+    }
+}
+
+void SessionWriter::Committed(bool success) {
+    if (!marker_) return;
+    if (success) {
+        InterlockedExchange64(&marker_->disk, marker_->writing);
+        // Never erase a newer selection made while the worker was saving.
+        InterlockedCompareExchange64(&marker_->selection, 0, Marker::Encode(submitted_));
+    }
+    InterlockedExchange64(&marker_->writing, 0);
+}
+
+std::optional<bool> SessionWriter::Complete(UINT_PTR ticket) {
+    if (ticket != ticket_ || !pending_.valid()) return std::nullopt;
+    const bool saved = pending_.get();
+    Committed(saved);
+    return saved;
+}
+
+void SessionWriter::Drain() {
+    if (pending_.valid()) Complete(ticket_);
+}
+
+bool SessionWriter::SaveNow(const AppState& state) {
+    // Structural edits and shutdown serialize behind any in-flight snapshot.
+    Drain();
+    const bool saved = store_.Save(state, state.session.normalRect, state.session.maximized);
+    if (marker_) {
+        if (saved) {
+            InterlockedExchange64(&marker_->selection, 0);
+            InterlockedExchange64(&marker_->disk, Marker::Identity(state));
+        }
+    }
+    return saved;
+}
 
 ConfigStore::ConfigStore(std::filesystem::path overridePath) {
     if (!overridePath.empty()) {

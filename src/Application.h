@@ -105,6 +105,7 @@ private:
         PresetUpdate = 4009,
     };
 
+    static constexpr UINT kSelectionSaved = WM_APP + 85;
     static constexpr UINT kTrayMessage = WM_APP + 60;
     static constexpr UINT kShowRegistrationErrors = WM_APP + 61;
     static constexpr UINT kCloseTabMessage = WM_APP + 62;
@@ -313,7 +314,8 @@ private:
     // Event-based, privacy-preserving geometry diagnostics. No URLs or text.
     void LogWindowState(std::string_view event, const std::string& details = {});
     void ToggleMaximizedLogged(const char* reason);
-    void SaveConfiguration();
+    void SaveConfiguration(bool background = false);
+    void ReportConfigSave(bool success);
     void ApplyPreset(const Preset& preset);
     Preset CapturePreset(const std::wstring& name) const;
     void SetControlFont(HWND control, HFONT font = nullptr) const;
@@ -402,6 +404,7 @@ private:
 
     AppState state_;
     ConfigStore config_;
+    SessionWriter sessionWriter_{config_};
     LogStore logs_{config_.Path()};
     ThemeManager theme_;
     HotkeyManager hotkeys_;

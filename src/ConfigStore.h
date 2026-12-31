@@ -33,6 +33,8 @@ public:
 
     bool Open(AppState& state);
     bool Remember(int index);
+    bool RememberWindow(RECT normal, bool maximized, int opacity);
+    bool HasWindowRecord() const { return window_ != nullptr; }
     bool Busy() const;
     std::optional<bool> Poll();
     bool Submit(const AppState& state, HWND target, UINT message);
@@ -42,6 +44,9 @@ public:
 
 private:
     struct Marker;
+    struct WindowRecord;
+    WindowRecord* window_ = nullptr;
+    LONG64 submittedWindow_ = 0;
     const ConfigStore& store_;
     Marker* marker_ = nullptr;
     std::future<bool> pending_;

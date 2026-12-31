@@ -567,9 +567,95 @@ int SelectionCrashChild(KillPoint point) {
         if (!writer.Remember(1) || !writer.Submit(model, nullptr, 0)) return 3;
     }
     if (point != KillPoint::BeforeRetryNotification && !writer.Remember(2)) return 4;
+    model.session.normalRect = {-1640, -40, -640, 660};
+    model.session.maximized = point == KillPoint::BeforeRetryNotification;
+    model.settings.autoHideOpacityPercent = 42;
+    if (!writer.RememberWindow(model.session.normalRect, model.session.maximized,
+                               model.settings.autoHideOpacityPercent)) return 10;
     // No destructors, timer, flush or WM_DESTROY.
     TerminateProcess(GetCurrentProcess(), 73);
     return 5;
+}
+
+void TestWindowRecovery() {
+    using namespace xiaochuang;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / (L"XcWindowRecovery-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(root)) { Check(false, L"创建窗口恢复测试目录"); return; }
+    const auto file = root / L"config.ini";
+    const auto record = root / L"config.ini.window";
+    ConfigStore store(file);
+    AppState state;
+    state.tabs = {{L"A", L"https://example.org/window"}};
+    const RECT first{40, 60, 740, 580}, second{-1400, -200, -640, 380};
+    const auto bytes = [](const fs::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    {
+        SessionWriter writer(store);
+        Check(writer.Open(state) && writer.HasWindowRecord() && writer.SaveNow(state),
+              L"新目录初始化窗口恢复记录");
+        const auto initial = bytes(file);
+        bool valid = true;
+        for (int i = 0; i < 10000; ++i) valid &= writer.RememberWindow(first, false, i % 101);
+        Check(valid && bytes(file) == initial && fs::file_size(record) == 96 &&
+              fs::file_size(root / L"config.ini.selection") == 32,
+              L"一万次滑块输入不会直接重写整份配置，原选中记录格式不变");
+        Check(!writer.RememberWindow({0, 0, 0, 0}, true, 10) &&
+              !writer.RememberWindow({LONG_MIN, 0, LONG_MAX, 500}, false, 50) &&
+              !writer.RememberWindow(second, true, 101), L"拒绝越界坐标、空区域与异常透明度");
+    }
+    {
+        SessionWriter writer(store);
+        Check(store.Load(state) && writer.Open(state) && EqualRect(&first, &state.session.normalRect) &&
+              state.settings.autoHideOpacityPercent == 0, L"最后一笔有效透明度为零时仍能恢复");
+        Check(writer.Submit(state, nullptr, 0) && writer.RememberWindow(second, true, 37) &&
+              writer.Complete(1).value_or(false), L"旧快照写盘期间提交新状态");
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        SessionWriter writer(store);
+        Check(store.Load(state) && EqualRect(&first, &state.session.normalRect) &&
+              writer.Open(state) && EqualRect(&second, &state.session.normalRect) &&
+              state.session.maximized && state.settings.autoHideOpacityPercent == 37,
+              L"旧快照完成后保留新位置，重复异常退出仍能恢复");
+        if (pass) Check(writer.SaveNow(state), L"正常保存回写已恢复的窗口状态");
+    }
+    {
+        SessionWriter writer(store);
+        Check(store.Load(state) && EqualRect(&second, &state.session.normalRect) &&
+              state.session.maximized && state.settings.autoHideOpacityPercent == 37 &&
+              writer.Open(state) && writer.RememberWindow(first, false, 40),
+              L"完整配置能独立恢复负坐标和最大化状态");
+    }
+    state.settings.autoHideOpacityPercent = 61;
+    Check(store.Save(state, second, true), L"模拟在应用外手动调整透明度");
+    {
+        SessionWriter writer(store);
+        Check(store.Load(state) && writer.Open(state) && EqualRect(&second, &state.session.normalRect) &&
+              state.settings.autoHideOpacityPercent == 61, L"外部改动优先于陈旧的恢复记录");
+        writer.RememberWindow(first, false, 30);
+    }
+    {
+        auto data = bytes(record);
+        if (data.size() == 96) {
+            data[63] ^= 0x40;
+            data[95] ^= 0x40;
+            std::ofstream(record, std::ios::binary | std::ios::trunc).write(data.data(), 96);
+        }
+        SessionWriter writer(store);
+        Check(store.Load(state) && writer.Open(state) && state.settings.autoHideOpacityPercent == 61 &&
+              EqualRect(&second, &state.session.normalRect), L"损坏的窗口记录不会覆盖有效配置");
+    }
+    {
+        std::ofstream(record, std::ios::binary | std::ios::trunc) << "unrelated";
+        SessionWriter writer(store);
+        Check(store.Load(state) && writer.Open(state) && !writer.HasWindowRecord() &&
+              writer.Remember(0) && writer.SaveNow(state) && bytes(record) == "unrelated",
+              L"同名陌生文件不被覆盖，保留标签恢复与配置保存");
+    }
+    fs::remove_all(root);
 }
 
 void TestSaveNotification() {
@@ -664,6 +750,8 @@ void TestSelectionPersistence() {
                       writer.Open(restored) && restored.currentTabIndex == 0 &&
                       restored.tabs[0].url == L"https://example.org/b",
                       L"重试写完后通知前终止，不能把旧索引用到新列表上");
+                Check(restored.session.maximized && restored.session.normalRect.left == -1640 &&
+                      restored.settings.autoHideOpacityPercent == 42, L"重试通知前终止仍恢复最大化和透明度");
             }
             fs::remove_all(dir);
             continue;
@@ -673,6 +761,9 @@ void TestSelectionPersistence() {
             Check(store.Load(restored) && restored.currentTabIndex != 2 && writer.Open(restored) &&
                   restored.currentTabIndex == 2 && restored.tabs.size() == 3,
                   overlap ? L"后台写入时强制终止后恢复最新位置" : L"计时器触发前强制终止后恢复最新位置");
+            const RECT moved{-1640, -40, -640, 660};
+            Check(EqualRect(&restored.session.normalRect, &moved) &&
+                  restored.settings.autoHideOpacityPercent == 42, L"后台保存完成前终止仍恢复负坐标窗口和最新透明度");
             if (restored.tabs.size() != 3) return;
             restored.currentTabIndex = 1;
             Check(writer.Remember(1) && writer.Submit(restored, nullptr, 0) &&
@@ -1933,7 +2024,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.2-test.1 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.2-test.2 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -1991,6 +2082,7 @@ int wmain(int argc, wchar_t** argv) {
     TestTabCommands();
     TestSelectionPersistence();
     TestSaveNotification();
+    TestWindowRecovery();
     TestConfigSaveSchedule();
     TestTabSelectionSave();
     TestIniTransaction();

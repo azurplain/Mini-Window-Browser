@@ -315,6 +315,7 @@ private:
     // Event-based, privacy-preserving geometry diagnostics. No URLs or text.
     void LogWindowState(std::string_view event, const std::string& details = {});
     void ToggleMaximizedLogged(const char* reason);
+    void RememberWindowState();
     void SaveConfiguration(bool background = false);
     void ReportConfigSave(bool success);
     void ArmConfigTimer(UINT delay);

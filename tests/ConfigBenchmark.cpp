@@ -109,6 +109,7 @@ int RunConfigBenchmark() {
                           << " median_complete_us=" << completion[7] << '\n';
             }
             std::filesystem::remove(root / L"config.ini.selection");
+            std::filesystem::remove(root / L"config.ini.window");
         }
     }
     AppState state;

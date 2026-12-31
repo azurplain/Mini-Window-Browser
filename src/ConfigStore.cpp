@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 
 #include <chrono>
+#include <climits>
 #include <cwchar>
 #include <cwctype>
 #include <sstream>
@@ -131,38 +132,107 @@ struct SessionWriter::Marker {
     }
 };
 
-SessionWriter::~SessionWriter() {
-    Drain();
-    if (marker_) UnmapViewOfFile(marker_);
-}
+// Two slots keep the previous complete record usable until the UI thread
+// atomically publishes the next one. No file flush or worker per slider tick.
+struct SessionWriter::WindowRecord {
+    struct Slot {
+        RECT rect;
+        LONG maximized;
+        LONG opacity;
+        LONG64 checksum;
 
-bool SessionWriter::Open(AppState& state) {
-    if (marker_) return false;
-    constexpr LONG64 magic = 0x584353454C303031LL;
-    auto path = store_.Path();
-    path += L".selection";
+        LONG64 Sum(LONG64 seed) const {
+            UINT64 value = static_cast<UINT64>(seed);
+            for (LONG n : {rect.left, rect.top, rect.right, rect.bottom, maximized, opacity})
+                value = (value ^ static_cast<UINT32>(n)) * 1099511628211ULL;
+            return static_cast<LONG64>(value | 1);
+        }
+        bool Valid() const {
+            const auto width = static_cast<LONG64>(rect.right) - rect.left;
+            const auto height = static_cast<LONG64>(rect.bottom) - rect.top;
+            return rect.left >= -1000000 && rect.left <= 1000000 &&
+                   rect.top >= -1000000 && rect.top <= 1000000 &&
+                   width >= 160 && width <= 1000000 && height >= 120 && height <= 1000000 &&
+                   (maximized == 0 || maximized == 1) && opacity >= 0 && opacity <= 100;
+        }
+    };
+    LONG64 magic, disk, writing, sequence;
+    Slot slots[2];
+
+    static LONG64 Identity(const AppState& state, LONG64 tabs) {
+        return Slot{state.session.normalRect, state.session.maximized,
+                    state.settings.autoHideOpacityPercent, 0}.Sum(tabs);
+    }
+
+    void Restore(AppState& state, LONG64 tabs) {
+        const auto id = Identity(state, tabs);
+        const auto& slot = slots[sequence & 1];
+        if (sequence > 0 && (id == disk || id == writing) &&
+            slot.Valid() && slot.checksum == slot.Sum(sequence)) {
+            state.session.normalRect = slot.rect;
+            state.session.maximized = slot.maximized != 0;
+            state.settings.autoHideOpacityPercent = slot.opacity;
+        } else {
+            InterlockedExchange64(&sequence, 0);
+        }
+        InterlockedExchange64(&disk, id);
+        InterlockedExchange64(&writing, 0);
+    }
+
+    bool Publish(RECT normal, bool maximized, int opacity) {
+        Slot next{normal, maximized, opacity, 0};
+        if (!next.Valid()) return false;
+        const LONG64 serial = sequence == LLONG_MAX ? 2 : sequence + 1;
+        next.checksum = next.Sum(serial);
+        slots[serial & 1] = next;
+        InterlockedExchange64(&sequence, serial);
+        return true;
+    }
+};
+
+namespace {
+template<typename T>
+T* OpenRecord(const std::filesystem::path& path, LONG64 magic) {
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                     OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
     const bool fresh = GetLastError() != ERROR_ALREADY_EXISTS;
     BY_HANDLE_FILE_INFORMATION info{};
     const bool safe = GetFileInformationByHandle(file, &info) &&
         !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && info.nNumberOfLinks == 1 &&
-        !info.nFileSizeHigh && (fresh || info.nFileSizeLow == sizeof(Marker));
-    HANDLE mapping = safe ? CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, sizeof(Marker), nullptr) : nullptr;
+        !info.nFileSizeHigh && (fresh || info.nFileSizeLow == sizeof(T));
+    HANDLE mapping = safe ? CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, sizeof(T), nullptr) : nullptr;
     CloseHandle(file);
-    if (!mapping) return false;
-    auto view = static_cast<Marker*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Marker)));
+    if (!mapping) return nullptr;
+    auto view = static_cast<T*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(T)));
     CloseHandle(mapping);
-    if (!view) return false;
+    if (!view) return nullptr;
     if (!fresh && view->magic != magic) {
         UnmapViewOfFile(view);
-        return false;
+        return nullptr;
     }
+    if (fresh) view->magic = magic;
+    return view;
+}
+} // namespace
+
+SessionWriter::~SessionWriter() {
+    Drain();
+    if (marker_) UnmapViewOfFile(marker_);
+    if (window_) UnmapViewOfFile(window_);
+}
+
+bool SessionWriter::Open(AppState& state) {
+    if (marker_ || window_ || store_.WritesDisabled()) return false;
+    static_assert(sizeof(WindowRecord) == 96 && sizeof(Marker) == 32);
+    auto path = store_.Path();
+    path += L".selection";
+    auto view = OpenRecord<Marker>(path, 0x584353454C303031LL);
+    if (!view) return false;
     marker_ = view;
     const auto id = Marker::Identity(state);
     const auto index = static_cast<UINT32>(view->selection);
-    if (!fresh && (id == view->disk || id == view->writing) &&
+    if ((id == view->disk || id == view->writing) &&
         index < state.tabs.size() && Marker::Encode(static_cast<int>(index)) == view->selection) {
         state.currentTabIndex = state.session.activeTab = static_cast<int>(index);
     } else {
@@ -170,7 +240,10 @@ bool SessionWriter::Open(AppState& state) {
     }
     InterlockedExchange64(&view->disk, id);
     InterlockedExchange64(&view->writing, 0);
-    view->magic = magic;
+    path = store_.Path();
+    path += L".window";
+    window_ = OpenRecord<WindowRecord>(path, 0x584357494E303031LL);
+    if (window_) window_->Restore(state, id);
     return true;
 }
 
@@ -178,6 +251,10 @@ bool SessionWriter::Remember(int index) {
     if (!marker_ || !matchesDisk_ || index < 0) return false;
     InterlockedExchange64(&marker_->selection, Marker::Encode(index));
     return true;
+}
+
+bool SessionWriter::RememberWindow(RECT normal, bool maximized, int opacity) {
+    return window_ && window_->Publish(normal, maximized, opacity);
 }
 
 bool SessionWriter::Busy() const {
@@ -191,6 +268,10 @@ bool SessionWriter::Submit(const AppState& state, HWND target, UINT message) {
     submitted_ = state.currentTabIndex;
     if (marker_) {
         submittedIdentity_ = Marker::Identity(state);
+        if (window_) {
+            submittedWindow_ = window_->sequence;
+            InterlockedExchange64(&window_->writing, WindowRecord::Identity(state, submittedIdentity_));
+        }
         // A retry after a structural failure has two different index spaces.
         // Only the old file may use the old marker. The replacement already
         // contains its own selection even if the UI never sees the result.
@@ -214,6 +295,13 @@ bool SessionWriter::Submit(const AppState& state, HWND target, UINT message) {
 }
 
 void SessionWriter::Committed(bool success) {
+    if (window_) {
+        if (success) {
+            InterlockedCompareExchange64(&window_->sequence, 0, submittedWindow_);
+            InterlockedExchange64(&window_->disk, window_->writing);
+        }
+        InterlockedExchange64(&window_->writing, 0);
+    }
     if (!marker_) return;
     if (success) {
         // Invalidate the old selection before publishing the replacement's
@@ -254,6 +342,10 @@ bool SessionWriter::SaveNow(const AppState& state) {
         if (saved) {
             InterlockedExchange64(&marker_->selection, 0);
             InterlockedExchange64(&marker_->disk, id);
+            if (window_) {
+                InterlockedExchange64(&window_->sequence, 0);
+                InterlockedExchange64(&window_->disk, WindowRecord::Identity(state, id));
+            }
         }
     }
     return saved;

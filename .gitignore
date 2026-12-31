@@ -367,3 +367,4 @@ FodyWeavers.xsd
 
 # Crash recovery marker next to the local profile
 config.ini.selection
+config.ini.window

@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test2LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.2-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test2";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.2-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test2LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.2-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test2Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.2-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -318,6 +318,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
     configError_ = !config_.Load(state_);
     if (!configError_ && !sessionWriter_.Open(state_)) logs_.Write("config.selection.sync_fallback");
     if (configError_) logs_.Write("config.load.failed", "writes_disabled=1");
+    else if (!sessionWriter_.HasWindowRecord()) logs_.Write("config.window.recovery_unavailable");
     logs_.SetRetention(state_.settings.autoCleanLogs, state_.settings.logRetentionDays);
 #if defined(XC_VISUAL)
     constexpr LPCWSTR hosting = nullptr;
@@ -804,6 +805,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         break;
     case WM_EXITSIZEMOVE:
         windowModes_.UpdateNormalRectFromWindow(windowDragActive_ ? &windowDragStartRect_ : nullptr);
+        RememberWindowState();
         SaveConfiguration(true);
         if (windowDragActive_) {
             LogWindowState("window.drag.end",
@@ -3027,7 +3029,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.1");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.2");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -3760,7 +3762,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5.2-test.1\n\n"
+                L"小窗浏览器 v1.5.2-test.2\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -3791,6 +3793,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             SetTextIfChanged(settingsControls_.opacityEdit, std::to_wstring(value));
             updatingSettingsControls_ = false;
             state_.settings.autoHideOpacityPercent = value;
+            RememberWindowState();
             windowModes_.RefreshVisualState();
             constexpr UINT delay = 250;
             settingsSaveDeadline_.Arm(GetTickCount64(), delay);
@@ -4385,11 +4388,22 @@ void Application::ToggleMaximizedLogged(const char* reason) {
     const RECT prior = windowModes_.NormalRect();
     LogWindowState("window.mode.before", "action=maximize reason=" + std::string(reason));
     windowModes_.ToggleMaximized();
+    if (windowModes_.Mode() != before) {
+        RememberWindowState();
+        SaveConfiguration(true);
+    }
     ApplyPendingFullscreenFit();
     SetTextIfChanged(maximizeButton_, windowModes_.IsSeamlessMaximized() ? L"❐" : L"□");
     LogWindowState("window.mode.changed",
         "reason=" + std::string(reason) + " from=" + ModeLog(before) +
         " previous_normal=" + RectLog(prior));
+}
+
+void Application::RememberWindowState() {
+    // Keep the normal restore rectangle, not a temporary fullscreen video,
+    // minimized window or maximized work area.
+    sessionWriter_.RememberWindow(windowModes_.NormalRect(), windowModes_.RestoreMaximized(),
+                                  state_.settings.autoHideOpacityPercent);
 }
 
 void Application::SaveConfiguration(bool background) {

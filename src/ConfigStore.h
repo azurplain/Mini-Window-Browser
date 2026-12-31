@@ -13,6 +13,7 @@ public:
     explicit ConfigStore(std::filesystem::path overridePath = {});
 
     const std::filesystem::path& Path() const noexcept { return path_; }
+    bool WritesDisabled() const { return loadFailed_; }
     bool Load(AppState& state) const;
     bool Save(const AppState& state, const RECT& normalRect, bool maximized) const;
 
@@ -33,6 +34,7 @@ public:
     bool Open(AppState& state);
     bool Remember(int index);
     bool Busy() const;
+    std::optional<bool> Poll();
     bool Submit(const AppState& state, HWND target, UINT message);
     std::optional<bool> Complete(UINT_PTR ticket);
     bool SaveNow(const AppState& state);
@@ -45,6 +47,8 @@ private:
     std::future<bool> pending_;
     UINT_PTR ticket_ = 0;
     int submitted_ = -1;
+    LONG64 submittedIdentity_ = 0;
+    bool matchesDisk_ = true;
     void Committed(bool success);
 };
 

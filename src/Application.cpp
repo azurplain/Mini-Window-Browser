@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV151Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.1-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test1Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.1-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -804,7 +804,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         break;
     case WM_EXITSIZEMOVE:
         windowModes_.UpdateNormalRectFromWindow(windowDragActive_ ? &windowDragStartRect_ : nullptr);
-        SaveConfiguration();
+        SaveConfiguration(true);
         if (windowDragActive_) {
             LogWindowState("window.drag.end",
                 "start=" + RectLog(windowDragStartRect_) +
@@ -931,7 +931,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case kBrowserErrorMessage:
         ShowNextBrowserError();
         return 0;
-    case kSelectionSaved:
+    case kConfigSaved:
         if (const auto saved = sessionWriter_.Complete(wParam)) ReportConfigSave(*saved);
         return 0;
     case kRecreateWebViewMessage:
@@ -943,6 +943,16 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         ShowHotkeyErrors();
         return 0;
     case WM_TIMER:
+        if (wParam == kConfigTimerId) {
+            // Covers a lost completion notification, or a bounded retry after
+            // a failed write. A stale WM_TIMER must not start another snapshot.
+            if (!configDeadline_.Ready(GetTickCount64()) || sessionWriter_.Busy()) return 0;
+            KillTimer(window, kConfigTimerId);
+            configDeadline_.Cancel();
+            if (const auto saved = sessionWriter_.Poll()) ReportConfigSave(*saved);
+            else SaveConfiguration(true);
+            return 0;
+        }
         if (wParam == kTabSelectionSaveTimerId) {
             // WM_EXITSIZEMOVE already saves geometry and selection together.
             if (windowDragActive_) KillTimer(window, kTabSelectionSaveTimerId);
@@ -3017,7 +3027,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.1");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.1");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -3437,7 +3447,7 @@ bool Application::CreateSettingsControls(HWND owner) {
         return button;
     };
     settingsControls_.diagnostics = action(kLogMenuLabel, SettingsDiagnostics, 0, 172);
-    action(L"关于 v1.5.1", SettingsAbout, 182, 140);
+    action(L"关于 v1.5.2", SettingsAbout, 182, 140);
     action(L"GitHub 主页", SettingsRepository, 332, 172);
     action(L"赞赏", SettingsSupport, 514, 128);
     y += Scale(58);
@@ -3750,7 +3760,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5.1\n\n"
+                L"小窗浏览器 v1.5.2-test.1\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -3802,7 +3812,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
             return 0;
         }
         if (wParam == kSettingsSaveTimerId) {
-            if (settingsSaveDeadline_.Ready(GetTickCount64())) SaveConfiguration();
+            if (settingsSaveDeadline_.Ready(GetTickCount64())) SaveConfiguration(true);
             return 0;
         }
         break;
@@ -4384,25 +4394,41 @@ void Application::ToggleMaximizedLogged(const char* reason) {
 
 void Application::SaveConfiguration(bool background) {
     if (!mainWindow_ || shuttingDown_) return;
-    // Slow storage must not turn the next tab switch into a blocking join.
-    // Leave its deadline armed and retry with the newest model.
-    if (background && sessionWriter_.Busy() &&
-        SetTimer(mainWindow_, kTabSelectionSaveTimerId, 100, nullptr)) return;
     // A full snapshot includes both the current tab and the opacity slider.
     if (tabSelectionSave_.Cancel()) KillTimer(mainWindow_, kTabSelectionSaveTimerId);
     if (settingsSaveDeadline_.due) {
         settingsSaveDeadline_.Cancel();
         if (settingsWindow_) KillTimer(settingsWindow_, kSettingsSaveTimerId);
     }
+    if (configSaves_.Defer(background, sessionWriter_.Busy())) return;
+    if (configDeadline_.due) {
+        KillTimer(mainWindow_, kConfigTimerId);
+        configDeadline_.Cancel();
+    }
     windowModes_.UpdateNormalRectFromWindow();
     state_.session.normalRect = windowModes_.NormalRect();
     state_.session.maximized = windowModes_.RestoreMaximized();
     state_.session.activeTab = state_.currentTabIndex;
-    if (background && sessionWriter_.Submit(state_, mainWindow_, kSelectionSaved)) return;
+    if (background && sessionWriter_.Submit(state_, mainWindow_, kConfigSaved)) {
+        ArmConfigTimer(1500);
+        return;
+    }
     ReportConfigSave(sessionWriter_.SaveNow(state_));
 }
 
+void Application::ArmConfigTimer(UINT delay) {
+    configDeadline_.Arm(GetTickCount64(), delay);
+    if (!SetTimer(mainWindow_, kConfigTimerId, delay, nullptr)) {
+        configDeadline_.Cancel();
+        logs_.Write("config.timer.failed");
+    }
+}
+
 void Application::ReportConfigSave(bool success) {
+    if (configDeadline_.due) {
+        KillTimer(mainWindow_, kConfigTimerId);
+        configDeadline_.Cancel();
+    }
     const bool failed = !success;
     if (configError_ != failed) {
         configError_ = failed;
@@ -4423,6 +4449,10 @@ void Application::ReportConfigSave(bool success) {
             lastSavedMaximized_ = state_.session.maximized;
         }
     }
+    if (shuttingDown_ || config_.WritesDisabled()) return;
+    const auto next = configSaves_.Finish(success);
+    if (next == ConfigSaveSchedule::Next::Resubmit) SaveConfiguration(true);
+    else if (next == ConfigSaveSchedule::Next::Retry) ArmConfigTimer(configSaves_.Delay());
 }
 
 void Application::ApplyPreset(const Preset& preset) {

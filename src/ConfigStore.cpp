@@ -175,7 +175,7 @@ bool SessionWriter::Open(AppState& state) {
 }
 
 bool SessionWriter::Remember(int index) {
-    if (!marker_ || index < 0) return false;
+    if (!marker_ || !matchesDisk_ || index < 0) return false;
     InterlockedExchange64(&marker_->selection, Marker::Encode(index));
     return true;
 }
@@ -189,7 +189,13 @@ bool SessionWriter::Submit(const AppState& state, HWND target, UINT message) {
     Drain(); // A completed notification may still be queued.
 
     submitted_ = state.currentTabIndex;
-    if (marker_) InterlockedExchange64(&marker_->writing, Marker::Identity(state));
+    if (marker_) {
+        submittedIdentity_ = Marker::Identity(state);
+        // A retry after a structural failure has two different index spaces.
+        // Only the old file may use the old marker. The replacement already
+        // contains its own selection even if the UI never sees the result.
+        InterlockedExchange64(&marker_->writing, matchesDisk_ ? submittedIdentity_ : 0);
+    }
     try {
         pending_ = std::async(std::launch::async,
             [store = store_, snapshot = state, target, message, ticket = ++ticket_] {
@@ -210,9 +216,12 @@ bool SessionWriter::Submit(const AppState& state, HWND target, UINT message) {
 void SessionWriter::Committed(bool success) {
     if (!marker_) return;
     if (success) {
-        InterlockedExchange64(&marker_->disk, marker_->writing);
-        // Never erase a newer selection made while the worker was saving.
-        InterlockedCompareExchange64(&marker_->selection, 0, Marker::Encode(submitted_));
+        // Invalidate the old selection before publishing the replacement's
+        // identity. A newer compatible selection must survive the worker.
+        if (matchesDisk_) InterlockedCompareExchange64(&marker_->selection, 0, Marker::Encode(submitted_));
+        else InterlockedExchange64(&marker_->selection, 0);
+        InterlockedExchange64(&marker_->disk, submittedIdentity_);
+        matchesDisk_ = true;
     }
     InterlockedExchange64(&marker_->writing, 0);
 }
@@ -224,6 +233,11 @@ std::optional<bool> SessionWriter::Complete(UINT_PTR ticket) {
     return saved;
 }
 
+std::optional<bool> SessionWriter::Poll() {
+    if (Busy()) return std::nullopt;
+    return Complete(ticket_);
+}
+
 void SessionWriter::Drain() {
     if (pending_.valid()) Complete(ticket_);
 }
@@ -233,9 +247,13 @@ bool SessionWriter::SaveNow(const AppState& state) {
     Drain();
     const bool saved = store_.Save(state, state.session.normalRect, state.session.maximized);
     if (marker_) {
+        const auto id = Marker::Identity(state);
+        // A failed close/reorder leaves the old list on disk. An index from
+        // the edited list must not be interpreted against that old list.
+        matchesDisk_ = saved || marker_->disk == id;
         if (saved) {
             InterlockedExchange64(&marker_->selection, 0);
-            InterlockedExchange64(&marker_->disk, Marker::Identity(state));
+            InterlockedExchange64(&marker_->disk, id);
         }
     }
     return saved;

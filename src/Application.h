@@ -105,7 +105,7 @@ private:
         PresetUpdate = 4009,
     };
 
-    static constexpr UINT kSelectionSaved = WM_APP + 85;
+    static constexpr UINT kConfigSaved = WM_APP + 85;
     static constexpr UINT kTrayMessage = WM_APP + 60;
     static constexpr UINT kShowRegistrationErrors = WM_APP + 61;
     static constexpr UINT kCloseTabMessage = WM_APP + 62;
@@ -137,13 +137,14 @@ private:
     static constexpr UINT_PTR kBoundsRetryTimerId = 4414;
     static constexpr UINT_PTR kVisibilityRetryTimerId = 4415;
     static constexpr UINT_PTR kTabSelectionSaveTimerId = 4416;
+    static constexpr UINT_PTR kConfigTimerId = 4417;
     static constexpr UINT_PTR kReturnFocusTimer = 14801;
     static_assert([] {
         constexpr UINT_PTR timers[] = {kHotkeyHoldTimerId, kImmersionTimerId, kInputFallbackTimerId,
             kSettingsSaveTimerId, kInputDebounceTimerId, kContentWaitTimerId, kHotkeyRegistrationRetryTimerId,
             kContentProbeTimerId, kContentHealthTimerId, kTrayRetryTimerId, kStatsTimerId, kSettingsScrollTimerId,
             kLogFeedbackTimerId, kBoundsRetryTimerId, kVisibilityRetryTimerId,
-            kTabSelectionSaveTimerId, kReturnFocusTimer};
+            kTabSelectionSaveTimerId, kConfigTimerId, kReturnFocusTimer};
         for (size_t i = 0; i < std::size(timers); ++i)
             for (size_t j = i + 1; j < std::size(timers); ++j)
                 if (timers[i] == timers[j]) return false;
@@ -316,6 +317,9 @@ private:
     void ToggleMaximizedLogged(const char* reason);
     void SaveConfiguration(bool background = false);
     void ReportConfigSave(bool success);
+    void ArmConfigTimer(UINT delay);
+    ConfigSaveSchedule configSaves_;
+    OneShotDeadline configDeadline_;
     void ApplyPreset(const Preset& preset);
     Preset CapturePreset(const std::wstring& name) const;
     void SetControlFont(HWND control, HFONT font = nullptr) const;

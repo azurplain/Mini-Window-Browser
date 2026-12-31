@@ -278,7 +278,7 @@ bool MeasureLabels() {
         measure("privacy", L"日志仅保存在本机，不记录网址、网页标题或输入内容。", {0, 0, px(642), px(26)});
         for (const auto text : {L"日志与诊断 ▾", L"未检测到视频", L"日志写入失败", L"正在记录…"})
             measure("logs", text, {0, 0, px(152), px(30)});
-        measure("about", L"关于 v1.5.1", {0, 0, px(120), px(30)});
+        measure("about", L"关于 v1.5.2", {0, 0, px(120), px(30)});
         measure("homepage", L"GitHub 主页", {0, 0, px(152), px(30)});
         measure("support", L"赞赏", {0, 0, px(108), px(30)});
         measure("alipay", L"支付宝", {0, 0, px(252), px(34)});

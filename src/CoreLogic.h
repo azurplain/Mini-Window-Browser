@@ -47,6 +47,33 @@ private:
     ULONGLONG limit_ = 0, due_ = 0;
 };
 
+// Keep one follow-up request without capturing stale window geometry or
+// copying large models while a previous snapshot is still being written.
+class ConfigSaveSchedule {
+public:
+    enum class Next { Idle, Resubmit, Retry };
+    bool Defer(bool background, bool busy) {
+        queued_ = background && busy;
+        return queued_;
+    }
+    Next Finish(bool success) {
+        if (success) failures_ = 0;
+        if (queued_) {
+            queued_ = false;
+            return Next::Resubmit;
+        }
+        if (success || failures_ == std::size(delays_)) return Next::Idle;
+        ++failures_;
+        return Next::Retry;
+    }
+    UINT Delay() const { return failures_ ? delays_[failures_ - 1] : 0; }
+
+private:
+    static constexpr UINT delays_[] = {250, 1000, 3000};
+    size_t failures_ = 0;
+    bool queued_ = false;
+};
+
 // A transient controller error must not leave the last resize unapplied.
 // Retry the latest desired state, never a saved rectangle or visibility value.
 class ControllerRetry {

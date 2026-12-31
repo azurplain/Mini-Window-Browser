@@ -534,7 +534,9 @@ std::filesystem::path SelectionTestDir(DWORD pid) {
     return std::filesystem::temp_directory_path() / (L"XcSelection-" + std::to_wstring(pid));
 }
 
-int SelectionCrashChild(bool overlap) {
+enum class KillPoint { BeforeSave, Writing, BeforeRetryNotification };
+
+int SelectionCrashChild(KillPoint point) {
     using namespace xiaochuang;
     const auto dir = SelectionTestDir(GetCurrentProcessId());
     if (!std::filesystem::create_directory(dir)) return 1;
@@ -544,24 +546,101 @@ int SelectionCrashChild(bool overlap) {
     ConfigStore store(dir / L"config.ini");
     SessionWriter writer(store);
     if (!writer.Open(model) || !writer.SaveNow(model)) return 2;
-    if (overlap) {
+    if (point == KillPoint::BeforeRetryNotification) {
+        // A previous selection belongs to the three-tab list. Kill the
+        // process after the two-tab replacement, before consuming its result.
+        if (!writer.Remember(1)) return 6; // B is active.
+        model.tabs.erase(model.tabs.begin());
+        model.currentTabIndex = 0; // Closing A shifts B to position zero.
+        HANDLE lock = CreateFileW(store.Path().c_str(), GENERIC_READ, 0, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lock == INVALID_HANDLE_VALUE) return 7;
+        const bool blocked = !writer.SaveNow(model);
+        CloseHandle(lock);
+        if (!blocked || !writer.Submit(model, nullptr, 0)) return 8;
+        const auto end = GetTickCount64() + 5000;
+        while (writer.Busy() && GetTickCount64() < end) Sleep(1);
+        if (writer.Busy()) return 9;
+    } else if (point == KillPoint::Writing) {
         model.currentTabIndex = 1;
         model.tabs[0].url += L"/changed";
         if (!writer.Remember(1) || !writer.Submit(model, nullptr, 0)) return 3;
     }
-    if (!writer.Remember(2)) return 4;
+    if (point != KillPoint::BeforeRetryNotification && !writer.Remember(2)) return 4;
     // No destructors, timer, flush or WM_DESTROY.
     TerminateProcess(GetCurrentProcess(), 73);
     return 5;
 }
 
+void TestSaveNotification() {
+    using namespace xiaochuang;
+    namespace fs = std::filesystem;
+    // HWND_MESSAGE has no visual surface, desktop position, focus or input.
+    constexpr UINT message = WM_APP + 85;
+    const HWND sink = CreateWindowExW(0, L"static", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                      nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(sink && !IsWindowVisible(sink), L"使用独立的仅消息窗口验证保存回调");
+    if (!sink) return;
+    const auto dir = fs::temp_directory_path() / (L"XcNotify-" + std::to_wstring(GetCurrentProcessId()) +
+                                                 L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(dir)) { DestroyWindow(sink); Check(false, L"创建测试目录"); return; }
+    const auto receive = [&]() -> UINT_PTR {
+        MSG event{};
+        const auto end = GetTickCount64() + 5000;
+        do {
+            if (PeekMessageW(&event, sink, message, message, PM_REMOVE)) return event.wParam;
+            Sleep(1);
+        } while (GetTickCount64() < end);
+        return 0;
+    };
+    {
+        AppState state;
+        state.tabs = {{L"A", L"https://example.org/a"}, {L"B", L"https://example.org/b"}};
+        ConfigStore store(dir / L"config.ini");
+        SessionWriter writer(store);
+        ConfigSaveSchedule schedule;
+        Check(writer.Open(state) && writer.SaveNow(state), L"初始化离屏保存测试");
+        state.session.normalRect = {100, 200, 980, 750};
+        const auto first = state.session.normalRect;
+        state.settings.autoHideOpacityPercent = 33;
+        Check(writer.Submit(state, sink, message), L"后台提交窗口和滑块快照");
+        state.settings.autoHideOpacityPercent = 72;
+        state.session.normalRect = {40, 70, 800, 580};
+        state.currentTabIndex = 1;
+        writer.Remember(1);
+        schedule.Defer(true, true);
+        auto ticket = receive();
+        auto result = writer.Complete(ticket);
+        AppState stored;
+        Check(ticket && result.value_or(false) && store.Load(stored) &&
+              EqualRect(&first, &stored.session.normalRect) && stored.settings.autoHideOpacityPercent == 33 &&
+              stored.currentTabIndex == 0, L"真实完成消息对应提交时的独立快照");
+        Check(schedule.Finish(result.value_or(false)) == ConfigSaveSchedule::Next::Resubmit &&
+              writer.Submit(state, sink, message) && !writer.Complete(ticket).has_value(),
+              L"只补交最后的窗口位置、滑块和标签，拒绝旧消息");
+        const auto latest = receive();
+        Check(latest && latest != ticket && writer.Complete(latest).value_or(false) &&
+              store.Load(stored) && EqualRect(&state.session.normalRect, &stored.session.normalRect) &&
+              stored.settings.autoHideOpacityPercent == 72 && stored.currentTabIndex == 1,
+              L"完成消息返回后磁盘已保存最新状态");
+        Check(writer.Submit(state, sink, message), L"提交即将被同步写入替代的快照");
+        state.settings.autoHideOpacityPercent = 41;
+        Check(writer.SaveNow(state) && !writer.Complete(receive()).has_value() && store.Load(stored) &&
+              stored.settings.autoHideOpacityPercent == 41, L"退出前的同步保存不会被队列中的旧消息回滚");
+    }
+    DestroyWindow(sink);
+    fs::remove_all(dir);
+}
+
 void TestSelectionPersistence() {
     using namespace xiaochuang;
     namespace fs = std::filesystem;
-    for (bool overlap : {false, true}) {
+    for (auto point : {KillPoint::BeforeSave, KillPoint::Writing, KillPoint::BeforeRetryNotification}) {
         wchar_t exe[32768]{};
         GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        std::wstring cmd = overlap ? L"tests --kill-inflight" : L"tests --kill-selection";
+        const bool overlap = point == KillPoint::Writing;
+        std::wstring cmd = point == KillPoint::BeforeRetryNotification ? L"tests --kill-retry" :
+                           overlap ? L"tests --kill-inflight" : L"tests --kill-selection";
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION child{};
         const bool started = CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
@@ -578,6 +657,17 @@ void TestSelectionPersistence() {
         const auto path = dir / L"config.ini";
         ConfigStore store(path);
         AppState restored;
+        if (point == KillPoint::BeforeRetryNotification) {
+            {
+                SessionWriter writer(store);
+                Check(store.Load(restored) && restored.currentTabIndex == 0 && restored.tabs.size() == 2 &&
+                      writer.Open(restored) && restored.currentTabIndex == 0 &&
+                      restored.tabs[0].url == L"https://example.org/b",
+                      L"重试写完后通知前终止，不能把旧索引用到新列表上");
+            }
+            fs::remove_all(dir);
+            continue;
+        }
         {
             SessionWriter writer(store);
             Check(store.Load(restored) && restored.currentTabIndex != 2 && writer.Open(restored) &&
@@ -635,6 +725,41 @@ void TestSelectionPersistence() {
                   writer.Open(restored) && restored.currentTabIndex == 0 && writer.SaveNow(restored),
                   L"后台失败保留原配置与最新选择，解除占用后可重新保存");
         }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && writer.Open(restored), L"准备标签结构写入失败场景");
+            restored.currentTabIndex = 1;
+            Check(writer.SaveNow(restored), L"记录原标签列表以及活动位置");
+            restored.tabs.erase(restored.tabs.begin());
+            restored.currentTabIndex = 0;
+            HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(lock != INVALID_HANDLE_VALUE && !writer.SaveNow(restored), L"关闭第一个标签时配置被占用");
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+            Check(!writer.Remember(0), L"旧列表不能套用删除标签后的新索引");
+        }
+        {
+            SessionWriter writer(store);
+            Check(store.Load(restored) && writer.Open(restored) && restored.currentTabIndex == 1 &&
+                  restored.tabs.size() == 2, L"异常退出后不误选已被关闭的标签");
+            restored.currentTabIndex = 0;
+            Check(writer.Remember(0) && writer.Submit(restored, nullptr, 0), L"模拟无通知的异步写入");
+            const auto end = GetTickCount64() + 5000;
+            while (writer.Busy() && GetTickCount64() < end) Sleep(1);
+            Check(writer.Poll().value_or(false) && !writer.Poll().has_value() &&
+                  !writer.Complete(1).has_value(), L"漏掉的完成通知可补收且只处理一次");
+            restored.tabs.erase(restored.tabs.begin());
+            HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(lock != INVALID_HANDLE_VALUE && !writer.SaveNow(restored) &&
+                  !writer.Remember(0), L"磁盘上的标签列表过期时禁用索引更新");
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+            Check(writer.Submit(restored, nullptr, 0) && writer.Complete(2).value_or(false) &&
+                  writer.Remember(0), L"锁解除后后台重试成功，恢复即时选中位置记录");
+            Check(store.Load(restored) && restored.tabs.size() == 1 &&
+                  restored.currentTabIndex == 0, L"后台重试按最新列表保存");
+
+        }
         const auto marker = dir / L"config.ini.selection";
         std::ofstream(marker, std::ios::binary | std::ios::trunc) << "foreign data";
         {
@@ -644,6 +769,30 @@ void TestSelectionPersistence() {
         }
         fs::remove_all(dir);
     }
+}
+
+void TestConfigSaveSchedule() {
+    using namespace xiaochuang;
+    using Next = ConfigSaveSchedule::Next;
+    ConfigSaveSchedule schedule;
+    Check(!schedule.Defer(true, false), L"空闲时立即提交窗口和滑块的后台保存");
+    bool deferred = true;
+    for (int i = 0; i < 10000; ++i) deferred &= schedule.Defer(true, true);
+    Check(deferred && schedule.Finish(true) == Next::Resubmit &&
+          schedule.Finish(true) == Next::Idle, L"忙时一万次更新仅留下一个最新请求");
+    Check(schedule.Defer(true, true) && !schedule.Defer(false, true) &&
+          schedule.Finish(true) == Next::Idle, L"同步退出或修改标签时结清后台请求");
+    Check(schedule.Defer(true, true) && schedule.Finish(false) == Next::Resubmit,
+          L"旧保存失败优先提交最新模型");
+    for (UINT delay : {250u, 1000u, 3000u}) {
+        Check(schedule.Finish(false) == Next::Retry && schedule.Delay() == delay,
+              L"临时写入失败按间隔重试");
+    }
+    Check(schedule.Finish(false) == Next::Idle && schedule.Finish(false) == Next::Idle,
+          L"持久失败停止重试，保留未保存提示");
+    Check(schedule.Finish(true) == Next::Idle && schedule.Delay() == 0 &&
+          schedule.Finish(false) == Next::Retry && schedule.Delay() == 250,
+          L"写入恢复后重新允许有限重试");
 }
 
 void TestTabSelectionSave() {
@@ -1784,7 +1933,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.1 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.2-test.1 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -1804,10 +1953,12 @@ int RunConfigBenchmark();
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring(argv[1]) == L"--selection-only") {
         TestSelectionPersistence();
+        TestSaveNotification();
         return failures ? 1 : 0;
     }
-    if (argc == 2 && std::wstring(argv[1]) == L"--kill-selection") return SelectionCrashChild(false);
-    if (argc == 2 && std::wstring(argv[1]) == L"--kill-inflight") return SelectionCrashChild(true);
+    if (argc == 2 && std::wstring(argv[1]) == L"--kill-selection") return SelectionCrashChild(KillPoint::BeforeSave);
+    if (argc == 2 && std::wstring(argv[1]) == L"--kill-inflight") return SelectionCrashChild(KillPoint::Writing);
+    if (argc == 2 && std::wstring(argv[1]) == L"--kill-retry") return SelectionCrashChild(KillPoint::BeforeRetryNotification);
     if (argc == 2 && std::wstring(argv[1]) == L"--benchmark-config") return RunConfigBenchmark();
     if (argc == 2 && std::wstring(argv[1]) == L"--media-scripts") {
         // Export exactly the generated JavaScript, including the C++ command
@@ -1839,6 +1990,8 @@ int wmain(int argc, wchar_t** argv) {
     TestLibrary();
     TestTabCommands();
     TestSelectionPersistence();
+    TestSaveNotification();
+    TestConfigSaveSchedule();
     TestTabSelectionSave();
     TestIniTransaction();
     TestNavigationInput();

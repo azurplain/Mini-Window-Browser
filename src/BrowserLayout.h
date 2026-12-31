@@ -284,15 +284,19 @@ struct SettingsScrollAnchor {
     int offset = 0;
     UINT dpi = 0;
     bool atEnd = false;
+    int section = -1;
 
-    int Resolve(const SettingsViewport& view, UINT scale, int requested, bool resizing) {
+    int Resolve(const SettingsViewport& view, UINT scale, int requested, bool resizing, int jump = -1) {
         if (resizing && dpi) {
             return atEnd ? view.Clamp(view.content) : view.Clamp(MulDiv(offset, scale, dpi));
         }
-        offset = view.Clamp(requested);
+        // Two headings can share the last viewport. Keep the requested
+        // heading through a resize, even when the sheet didn't move.
+        section = jump;
+        offset = jump >= 0 ? requested : view.Clamp(requested);
         dpi = scale;
-        atEnd = offset > 0 && offset == view.Clamp(view.content);
-        return offset;
+        atEnd = jump < 0 && offset > 0 && offset == view.Clamp(view.content);
+        return view.Clamp(offset);
     }
 };
 
@@ -303,6 +307,11 @@ struct SettingsLayout {
     bool folded = false;
     RECT header{}, viewport{}, sheet{};
     std::array<RECT, 5> links{};
+
+    bool MatchesViewport(int width, int height, UINT scale, bool fold) const {
+        return dpi && dpi == scale && folded == fold && header.right == width &&
+               viewport.bottom == height;
+    }
 
     SettingsLayout Scrolled(const SettingsViewport& view) const {
         auto next = *this;
@@ -352,23 +361,32 @@ inline RECT SettingsControlBounds(const RECT& base, const SettingsGap& gap, UINT
 // proportional to the device, and never queue animation behind the thumb.
 struct SettingsWheel {
     static constexpr ULONGLONG duration = 96;
+    static constexpr ULONGLONG lead = 8;
     int from = 0;
     int target = 0;
     ULONGLONG started = 0;
+    ULONGLONG lastStep = 0;
+    ULONGLONG precisionUntil = 0;
     bool active = false;
 
-    void Cancel() { active = false; }
+    void Cancel() {
+        active = false;
+        precisionUntil = 0;
+    }
 
-    int Tick(int current, ULONGLONG now) {
+    int Tick(int current, ULONGLONG now, bool immediate = false) {
         if (!active) return current;
         const auto elapsed = now >= started ? now - started : 0;
         if (elapsed >= duration) {
             active = false;
             return target;
         }
-        // Give immediate feedback on the first event, independently of timer resolution.
+        // The initial step already advances the curve by lead ms. An input
+        // burst must not replay that step for every detent before the next tick.
+        if (!immediate && (now < lastStep || now - lastStep < lead)) return current;
+        lastStep = now;
         const int remaining = static_cast<int>(duration - elapsed);
-        constexpr int total = static_cast<int>(duration) + 8;
+        constexpr int total = static_cast<int>(duration + lead);
         const int next = target + MulDiv(from - target, remaining * remaining, total * total);
         if (next == target) active = false;
         return next;
@@ -376,26 +394,30 @@ struct SettingsWheel {
 
     int Request(SettingsViewport& view, int delta, int pixels, bool animate, ULONGLONG now) {
         if (!delta || pixels <= 0) return view.scroll;
-        // Direct input (touchpad or page scrolling) takes over at the
-        // displayed position, never at a previous animation's destination.
-        if (!animate || delta % WHEEL_DELTA) {
-            Cancel();
+        // Precision streams can also contain whole detents. During one
+        // animation interval after a fractional delta keep those packets
+        // direct, otherwise the next fractional delta cuts them short.
+        if (!animate) Cancel();
+        else if (delta % WHEEL_DELTA) precisionUntil = now + duration;
+        if (!animate || now < precisionUntil) {
+            active = false;
             return view.Wheel(delta, pixels);
         }
-        const bool reverse = active && ((target > view.scroll) == (delta > 0));
-        const int base = active && !reverse ? target : view.scroll;
-        const int next = view.WheelFrom(base, delta, pixels);
-        if (next == view.scroll || std::abs(next - view.scroll) >= view.Page()) {
+        // Several line events may add up to a page in a short window.
+        // Only an explicit page request should bypass easing for that reason.
+        const bool continuing = active && ((target > view.scroll) == (delta < 0));
+        const int next = view.WheelFrom(continuing ? target : view.scroll, delta, pixels);
+        if (next == view.scroll) {
             Cancel();
             return next;
         }
-        if (!active || next != target) {
+        if (!continuing || next != target) {
             from = view.scroll;
             target = next;
             started = now;
             active = true;
         }
-        return Tick(view.scroll, now);
+        return Tick(view.scroll, now, !continuing);
     }
 };
 

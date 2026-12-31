@@ -381,7 +381,8 @@ void TestSettingsScrolling() {
     view.scroll = 100;
     for (int i = 0; i < 24; ++i) view.scroll = wheel.Request(view, -5, 77, true, 1300 + i);
     Check(!wheel.active && view.scroll == 177 && view.wheelRemainder == 0, L"高精度设备直接滚动，保留不足一像素的增量");
-    view.scroll = wheel.Request(view, -120, 72, true, 1400);
+    view.scroll = wheel.Request(view, -120, 72, true, 1450);
+    Check(wheel.active, L"精细输入结束后重新开始普通滚轮动画");
     wheel.Cancel();
     view.scroll = 510;
     Check(wheel.Tick(view.scroll, 1550) == 510, L"跳转分组、拖动滑块或关闭后丢弃旧计时消息");
@@ -442,7 +443,126 @@ void TestSettingsScrolling() {
     const int beforePage = view.scroll;
     view.scroll = wheel.Request(view, -120, view.Page(), false, 2401);
     Check(!wheel.active && view.scroll == beforePage + view.Page(), L"按页滚动不会叠加上一帧未完成的距离");
+}
 
+void TestSettingsWheelBursts() {
+    using namespace xiaochuang;
+    // A precision gesture may include a delta of exactly one detent.
+    // Easing just that packet loses most of it at the next fractional step.
+    {
+        SettingsViewport pad{500, 50, 1800, 400};
+        SettingsWheel gesture;
+        for (int delta : {-5, -120, -5})
+            pad.scroll = gesture.Request(pad, delta, 72, true, 2300);
+        std::cout << "wheel_mixed_delta_px=" << pad.scroll - 400 << " expected=78" << std::endl;
+        Check(!gesture.active && pad.scroll == 478, L"精细滚动中夹带的整格增量不被下一条消息截断");
+        bool direct = true;
+        for (int pixels : {24, 77, 144, 216}) {
+            for (int sign : {-1, 1}) {
+                SettingsViewport trace{450, 50, 2000, 750};
+                auto reference = trace;
+                SettingsWheel tracker;
+                ULONGLONG when = 0;
+                for (int d : {1, 15, 120, 240, 90, -120, -5, -240, -120, -32}) {
+                    when += 8;
+                    trace.scroll = tracker.Request(trace, sign * d, pixels, true, when);
+                    reference.scroll = reference.Wheel(sign * d, pixels);
+                    direct &= !tracker.active && trace.scroll == reference.scroll &&
+                              trace.wheelRemainder == reference.wheelRemainder;
+                }
+            }
+        }
+        Check(direct, L"精细滚动跨方向和缩放切换时，整格与小增量均按设备位移处理");
+        const int start = pad.scroll;
+        pad.scroll = gesture.Request(pad, -120, 72, true, 2450);
+        Check(gesture.active && pad.scroll > start && pad.scroll < start + 72,
+              L"精细滚动停下后普通滚轮仍有动画");
+        pad.scroll = gesture.Request(pad, 5, 72, true, 2451);
+        gesture.Cancel();
+        pad.scroll = gesture.Request(pad, -120, 72, true, 2452);
+        Check(gesture.active, L"主动取消滚动时清除上次精细输入状态");
+    }
+
+    // Synthetic wheel timestamps. Count changes of the sheet position, not
+    // display frames. Six detents span more than two short viewports.
+    {
+        SettingsViewport shortView{230, 50, 1800, 400};
+        SettingsWheel burst;
+        int changes = 0, largest = 0;
+        for (int i = 0; i < 6; ++i) {
+            const auto old = shortView.scroll;
+            shortView.scroll = burst.Request(shortView, -120, 72, true, 3000 + i);
+            if (shortView.scroll != old) ++changes;
+            largest = std::max(largest, shortView.scroll - old);
+        }
+        std::cout << "wheel_burst_changes=" << changes << " max_input_step_px=" << largest
+                  << " shown=" << shortView.scroll << " target=" << burst.target << std::endl;
+        Check(changes == 1 && shortView.scroll > 400 && shortView.scroll < 472,
+              L"快速连滚合并同一帧内的移动，第一格有即时反馈");
+        Check(burst.active && burst.target == 832 && largest < shortView.Page(),
+              L"累计滚动距离超过一页时仍保留动画，终点不丢步");
+        bool smoothBurst = true;
+        for (int i = 16; i <= 112; i += 16) {
+            const int step = burst.Tick(shortView.scroll, 3000 + i) - shortView.scroll;
+            smoothBurst &= step >= 0 && step < shortView.Page();
+            shortView.scroll += step;
+        }
+        Check(smoothBurst && !burst.active && shortView.scroll == 832,
+              L"短窗口连滚逐步到达目标，停止后不补画");
+        shortView.scroll = burst.Request(shortView, 480, 72, true, 3200);
+        Check(burst.active && burst.target == 544 && shortView.scroll > 544 && shortView.scroll < 832,
+              L"一条消息包含多格时也不直接跳屏");
+        const int visible = shortView.scroll;
+        shortView.scroll = burst.Request(shortView, -120, 72, true, 3201);
+        Check(shortView.scroll > visible && burst.target == visible + 72,
+              L"反向输入立即生效，不受同方向合并限制");
+    }
+
+    // Input can outrun WM_TIMER. Deliver the same total distance using
+    // different message packing, directions, viewport heights and timings.
+    bool accurate = true, paced = true;
+    int bursts = 0;
+    for (int height : {230, 500, 1100}) {
+        for (int distance : {24, 72, 144, 216, 480}) {
+            for (int delta : {-480, -240, -120, 120, 240, 480}) {
+                for (int period : {0, 1, 4, 8, 13, 20, 64, 125}) {
+                    SettingsViewport v{height, 50, 4200, 1600};
+                    SettingsWheel motion;
+                    int destination = v.scroll;
+                    int lastMove = -100;
+                    const auto advance = [&](int pos, int now) {
+                        accurate &= pos == std::clamp(pos, std::min(v.scroll, destination),
+                                                       std::max(v.scroll, destination));
+                        if (pos != v.scroll) {
+                            paced &= now - lastMove >= 8;
+                            lastMove = now;
+                        }
+                        v.scroll = pos;
+                    };
+                    int time = 0;
+                    for (int n = 0; n < 12; ++n) {
+                        time = n * period;
+                        destination = v.Clamp(destination - delta / WHEEL_DELTA * distance);
+                        advance(motion.Request(v, delta, distance, true, time), time);
+                        if (n == 0) accurate &= v.scroll != 1600;
+                        for (int tick = 12; tick < period && tick < 96; tick += 12)
+                            advance(motion.Tick(v.scroll, time + tick), time + tick);
+                    }
+                    advance(motion.Tick(v.scroll, time + 96), time + 96);
+                    accurate &= !motion.active && v.scroll == destination;
+                    ++bursts;
+                }
+            }
+        }
+    }
+    std::cout << "wheel_burst_sequences=" << bursts << std::endl;
+    Check(accurate, L"密集、稀疏和合并的滚轮消息均按系统行数到达目标，不回跳或越界");
+    Check(paced, L"同向滚轮和计时器共用移动间隔，到达边界后不重复移动");
+}
+
+void TestSettingsResizing() {
+    using namespace xiaochuang;
+    SettingsViewport view{500, 50, 1800};
     SettingsScrollAnchor anchor;
     const int end = view.Clamp(view.content);
     anchor.Resolve(view, 96, end, false);
@@ -456,6 +576,43 @@ void TestSettingsScrolling() {
           L"临时放大至无需滚动后还原，保留此前的阅读位置");
     anchor.Resolve(view, 120, 200, false);
     Check(anchor.Resolve(view, 240, 200, true) == 400, L"手动滚动或跳转分组后使用新位置换算 DPI");
+
+    // The Performance and Log links can both be clamped to the last
+    // viewport. Making the window shorter should reveal the chosen heading.
+    {
+        SettingsViewport page{670, 50, 1800};
+        SettingsScrollAnchor jump;
+        const int clamped = jump.Resolve(page, 96, 1400, false, 3);
+        page.height = 270;
+        const int restored = jump.Resolve(page, 96, clamped, true);
+        std::cout << "settings_jump_clamped=" << clamped << " restored=" << restored
+                  << " expected=1400" << std::endl;
+        Check(clamped == 1180 && restored == 1400 && jump.section == 3,
+              L"跳转分组后缩短设置窗口，恢复被底部截断的分组位置");
+        page.height = 670;
+        const int log = jump.Resolve(page, 96, 1590, false, 4);
+        const int perf = jump.Resolve(page, 96, 1400, false, 3);
+        page = {405, 75, 2700};
+        Check(log == perf && jump.section == 3 && jump.Resolve(page, 144, perf, true) == 2100,
+              L"两组跳转落在同一屏时，跨 DPI 后仍跟随最后点击的组");
+        const int bottom = jump.Resolve(page, 144, page.content, false);
+        page.height -= 90;
+        Check(jump.section == -1 && jump.Resolve(page, 144, bottom, true) == bottom + 90,
+              L"手动滚到底部后取消分组定位，恢复底部跟随");
+        page.height = 3000;
+        const int fitAll = jump.Resolve(page, 144, 1050, false, 2);
+        page.height = 800;
+        Check(!fitAll && jump.Resolve(page, 144, fitAll, true) == 1050 && jump.section == 2,
+              L"一屏显示所有设置时点击分组，缩小窗口后仍能找到该组");
+        const auto layout = CalculateSettingsLayout(1100, page, 144, false);
+        Check(layout.MatchesViewport(1100, 800, 144, false) &&
+              !layout.MatchesViewport(1099, 800, 144, false) &&
+              !layout.MatchesViewport(1100, 799, 144, false) &&
+              !layout.MatchesViewport(1100, 800, 120, false) &&
+              !layout.MatchesViewport(1100, 800, 144, true) &&
+              !SettingsLayout{}.MatchesViewport(0, 0, 0, false),
+              L"只跳过尺寸、缩放和折叠状态均未变化的重复布局");
+    }
 
     int trips = 0, oldError = 0, newError = 0;
     for (const UINT monitor : {96u, 120u, 144u, 168u, 192u, 240u}) {
@@ -2024,7 +2181,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.2-test.2 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.2-test.3 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -2078,6 +2235,8 @@ int wmain(int argc, wchar_t** argv) {
     TestControllerUpdates();
     TestSettingsViewport();
     TestSettingsScrolling();
+    TestSettingsWheelBursts();
+    TestSettingsResizing();
     TestLibrary();
     TestTabCommands();
     TestSelectionPersistence();

@@ -280,7 +280,7 @@ private:
     void HandleSettingsScrollTick();
     LRESULT PaintPopupSurface(HWND window, UINT message, WPARAM wParam);
     void ReadSettingsControls();
-    void LayoutSettings(int scroll, bool resize = false);
+    void LayoutSettings(int scroll, bool resize = false, int jump = -1);
     void RevealSetting(HWND control);
     void UpdateSettingsFields();
     void SelectSettingsSection(int section);

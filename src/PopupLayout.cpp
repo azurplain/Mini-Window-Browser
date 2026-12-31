@@ -107,7 +107,7 @@ void Application::ScrollSettingsWheel(int delta) {
         next = settingsWheel_.target;
         settingsWheel_.Cancel();
     }
-    LayoutSettings(next);
+    if (next != settingsView_.scroll) LayoutSettings(next);
 }
 
 void Application::HandleSettingsScrollTick() {
@@ -118,10 +118,10 @@ void Application::HandleSettingsScrollTick() {
     }
     const int next = settingsWheel_.Tick(settingsView_.scroll, ScrollTimeMs());
     if (!settingsWheel_.active) KillTimer(settingsWindow_, kSettingsScrollTimerId);
-    LayoutSettings(next);
+    if (next != settingsView_.scroll) LayoutSettings(next);
 }
 
-void Application::LayoutSettings(int scroll, bool resize) {
+void Application::LayoutSettings(int scroll, bool resize, int jump) {
     if (settingsLayoutBusy_ || !settingsWindow_ || !settingsSheet_ || settingsItems_.empty()) return;
     settingsLayoutBusy_ = true;
     const auto finish = wil::scope_exit([this] { settingsLayoutBusy_ = false; });
@@ -137,6 +137,10 @@ void Application::LayoutSettings(int scroll, bool resize) {
         if (!GetClientRect(settingsWindow_, &client) || IsRectEmpty(&client)) return;
         width = client.right;
         const auto nextDpi = SettingsDpi(width, GetDpiForWindow(settingsWindow_));
+        // WM_DPICHANGED can deliver a synchronous WM_SIZE. Do not lay out
+        // twice or interrupt an active wheel animation on an unchanged size.
+        if (old.MatchesViewport(width, client.bottom, nextDpi, fadeGap_.folded)) return;
+        StopSettingsScroll();
         if (nextDpi != settingsLayoutDpi_) {
             if (!preserveAnchor) scroll = MulDiv(scroll, nextDpi, settingsLayoutDpi_);
             settingsLayoutDpi_ = nextDpi;
@@ -145,8 +149,8 @@ void Application::LayoutSettings(int scroll, bool resize) {
         view.header = px(50);
         view.content = scale(fadeGap_.Position(settingsBaseHeight_));
     }
-    if (!resize && old.dpi && view.scroll == view.Clamp(scroll)) return;
-    const int target = settingsAnchor_.Resolve(view, settingsLayoutDpi_, scroll, preserveAnchor);
+    if (!resize && jump < 0 && old.dpi && view.scroll == view.Clamp(scroll)) return;
+    const int target = settingsAnchor_.Resolve(view, settingsLayoutDpi_, scroll, preserveAnchor, jump);
     view.scroll = target;
     const auto next = resize || !old.dpi
         ? CalculateSettingsLayout(width, view, settingsLayoutDpi_, fadeGap_.folded)
@@ -164,12 +168,15 @@ void Application::LayoutSettings(int scroll, bool resize) {
     }
 
     const int previous = selectedSection_;
-    selectedSection_ = 0;
-    for (int i = 0; i < static_cast<int>(settingsSections_.size()); ++i) {
-        if (target >= scale(fadeGap_.Position(settingsSections_[i])) - px(8)) selectedSection_ = i;
+    selectedSection_ = settingsAnchor_.section;
+    if (selectedSection_ < 0) {
+        selectedSection_ = 0;
+        for (int i = 0; i < static_cast<int>(settingsSections_.size()); ++i) {
+            if (target >= scale(fadeGap_.Position(settingsSections_[i])) - px(8)) selectedSection_ = i;
+        }
+        if (target > 0 && target == view.Clamp(view.content))
+            selectedSection_ = static_cast<int>(settingsSections_.size()) - 1;
     }
-    if (target > 0 && target == view.Clamp(view.content))
-        selectedSection_ = static_cast<int>(settingsSections_.size()) - 1;
 
     // Keep each parent in a separate batch. The normal wheel path reaches
     // only the sheet move. It does no font, combo, item or navigation layout.
@@ -228,12 +235,7 @@ void Application::SelectSettingsSection(int section) {
     StopSettingsScroll();
     if (captureAction_) CancelHotkeyCapture();
     const int pos = section == 0 ? 0 : MulDiv(fadeGap_.Position(settingsSections_[section]), settingsLayoutDpi_, settingsBaseDpi_);
-    LayoutSettings(pos);
-    if (selectedSection_ != section) {
-        InvalidateRect(settingsLinks_[selectedSection_], nullptr, FALSE);
-        selectedSection_ = section;
-        InvalidateRect(settingsLinks_[section], nullptr, FALSE);
-    }
+    LayoutSettings(pos, false, section);
     const HWND anchors[] = {settingsControls_.home,
         IsWindowEnabled(settingsControls_.radius) ? settingsControls_.radius : settingsControls_.style,
         settingsControls_.hotkeys.front(), settingsControls_.holdRate, settingsControls_.logAutoClean};

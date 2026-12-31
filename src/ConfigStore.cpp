@@ -74,7 +74,13 @@ const std::array<const wchar_t*, kHotkeyCount> kHotkeyKeys = {
     L"Immersion", L"PlayPause", L"Back", L"Forward", L"PrevEp", L"NextEp", L"HideWin"
 };
 
-std::wstring EncodeAddress(std::wstring_view value, bool localFile) {
+enum class UrlPart { Search, FilePath, Navigation };
+
+bool EscapeForNavigation(wchar_t ch) {
+    return ch <= 0x20 || ch >= 0x7f || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'`';
+}
+
+std::wstring EncodeAddress(std::wstring_view value, UrlPart part) {
     // Convert the complete UTF-16 sequence so supplementary characters are
     // encoded once rather than replaced by two invalid surrogate halves.
     const int length = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
@@ -83,10 +89,13 @@ std::wstring EncodeAddress(std::wstring_view value, bool localFile) {
     WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
                         utf8.data(), length, nullptr, nullptr);
     constexpr wchar_t hex[] = L"0123456789ABCDEF";
-    std::wstring encoded = localFile ? L"file:///" : L"https://www.bing.com/search?q=";
+    std::wstring encoded;
+    if (part == UrlPart::FilePath) encoded = L"file:///";
+    if (part == UrlPart::Search) encoded = L"https://www.bing.com/search?q=";
     encoded.reserve(encoded.size() + utf8.size() * 3);
     for (const unsigned char byte : utf8) {
-        if ((localFile && (byte == '/' || byte == ':')) ||
+        if ((part == UrlPart::Navigation && !EscapeForNavigation(byte)) ||
+            (part == UrlPart::FilePath && (byte == '/' || byte == ':')) ||
             (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
             (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.' || byte == '~') {
             encoded += static_cast<wchar_t>(byte);
@@ -646,7 +655,7 @@ std::wstring NormalizeInputUrl(const std::wstring& input) {
         if (path.find_first_of(L"\"<>:|?*\r\n\t", 2) != path.npos) return value;
         std::wstring local(path);
         std::replace(local.begin(), local.end(), L'\\', L'/');
-        return EncodeAddress(local, true);
+        return EncodeAddress(local, UrlPart::FilePath);
     }
     const auto space = value.find_first_of(L" \t\r\n\u3000");
     const auto scheme = value.find(L"://");
@@ -674,7 +683,7 @@ std::wstring NormalizeInputUrl(const std::wstring& input) {
             return address;
         }
     }
-    return EncodeAddress(value, false);
+    return EncodeAddress(value, UrlPart::Search);
 }
 
 std::wstring NormalizeComparableUrl(std::wstring url) {
@@ -695,6 +704,32 @@ std::wstring NormalizeComparableUrl(std::wstring url) {
     if ((url.starts_with(L"https://") || url.starts_with(L"http://")) &&
         end != std::wstring::npos && url[end] == L'/' &&
         (end + 1 == url.size() || url[end+1] == L'?' || url[end+1] == L'#')) url.erase(end, 1);
+    return url;
+}
+
+void BookmarkIndex::Rebuild(const std::vector<Bookmark>& bookmarks) {
+    first_.clear();
+    first_.reserve(bookmarks.size());
+    for (size_t i = 0; i < bookmarks.size(); ++i)
+        first_.try_emplace(NormalizeComparableUrl(bookmarks[i].url), static_cast<int>(i));
+}
+
+int BookmarkIndex::Find(std::wstring url) const {
+    if (first_.empty()) return -1;
+    const auto it = first_.find(NormalizeComparableUrl(std::move(url)));
+    return it == first_.end() ? -1 : it->second;
+}
+
+// Compare event addresses separately from bookmarks. Preserve escaped
+// separators because hash routers may distinguish "/" from "%2F".
+std::wstring NavigationUrlKey(std::wstring url) {
+    url = NormalizeComparableUrl(std::move(url));
+    if (!url.empty() && url.find(L'#') == url.size() - 1) url.pop_back();
+    const auto scheme = url.find(L"://");
+    const auto path = url.find_first_of(L"/?#", scheme == url.npos ? 0 : scheme + 3);
+    if (path != url.npos && std::any_of(url.begin() + path, url.end(), EscapeForNavigation)) {
+        url.replace(path, url.npos, EncodeAddress(std::wstring_view(url).substr(path), UrlPart::Navigation));
+    }
     return url;
 }
 

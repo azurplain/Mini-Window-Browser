@@ -8,7 +8,45 @@
 #include <iostream>
 using namespace xiaochuang;
 using namespace std::chrono;
+// Measure just the star lookup, including normalization of the current URL.
+// Compare every position, including misses, before reporting timings.
+static bool BenchmarkBookmarkLookup() {
+    for (int n : {10, 250, 1000}) {
+        std::vector<Bookmark> rows;
+        std::vector<std::wstring> queries;
+        for (int i = 0; i < n; ++i)
+            rows.push_back({L"", L"https://docs.test/Guide/" + std::to_wstring(i) + L"?p=1#intro"});
+        for (int i = 0; i < 256; ++i) {
+            const int pos = i % 4 == 0 ? n : i % 4 == 1 ? n - 1 : (37 * i) % n;
+            queries.push_back(L"HTTPS://DOCS.TEST/Guide/" + std::to_wstring(pos) + L"?p=1#intro");
+        }
+        std::vector<int> before(queries.size()), after(queries.size());
+        BookmarkIndex index;
+        const auto a = steady_clock::now();
+        for (size_t i = 0; i < queries.size(); ++i) {
+            const auto key = NormalizeComparableUrl(queries[i]);
+            const auto it = std::find_if(rows.begin(), rows.end(), [&](const Bookmark& row) {
+                return NormalizeComparableUrl(row.url) == key;
+            });
+            before[i] = it == rows.end() ? -1 : static_cast<int>(it - rows.begin());
+        }
+        const auto b = steady_clock::now();
+        index.Rebuild(rows);
+        const auto c = steady_clock::now();
+        for (size_t i = 0; i < queries.size(); ++i) after[i] = index.Find(queries[i]);
+        const auto d = steady_clock::now();
+        if (before != after) return false;
+        std::cout << "bookmark_count=" << n << " queries=" << queries.size()
+                  << " scan_us=" << duration_cast<microseconds>(b-a).count()
+                  << " build_us=" << duration_cast<microseconds>(c-b).count()
+                  << " lookup_us=" << duration_cast<microseconds>(d-c).count()
+                  << " equal=1\n";
+    }
+    return true;
+}
+
 int RunConfigBenchmark() {
+    if (!BenchmarkBookmarkLookup()) return 20;
     std::cout << "ACP " << GetACP() << std::endl;
     const auto root = std::filesystem::temp_directory_path() /
         (L"Xc148-Synthetic-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));

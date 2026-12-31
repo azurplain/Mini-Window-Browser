@@ -5,8 +5,19 @@
 #include <filesystem>
 #include <future>
 #include <optional>
+#include <unordered_map>
 
 namespace xiaochuang {
+
+// UI-only, never part of an AppState snapshot. Preserve the first matching
+// entry when an existing file contains more than one copy of the same URL.
+class BookmarkIndex {
+public:
+    void Rebuild(const std::vector<Bookmark>& bookmarks);
+    int Find(std::wstring url) const;
+private:
+    std::unordered_map<std::wstring, int> first_;
+};
 
 class ConfigStore {
 public:
@@ -59,6 +70,7 @@ private:
 
 std::wstring NormalizeInputUrl(const std::wstring& input);
 std::wstring NormalizeComparableUrl(std::wstring url);
+std::wstring NavigationUrlKey(std::wstring url);
 std::wstring HotkeyDisplayText(const HotkeyBinding& binding);
 
 } // namespace xiaochuang

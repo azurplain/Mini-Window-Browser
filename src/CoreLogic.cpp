@@ -80,12 +80,9 @@ bool NavigationTracker::SameDocument(const std::wstring& key) {
     // Fragment-only navigation can raise SourceChanged without ever raising
     // NavigationStarting or assigning another navigation ID.
     if (!awaitingStart) return !provisional;
-    if (key.empty() || pending_.empty()) return false;
-    if (key != pending_) {
-        const auto hash = pending_.find(L'#');
-        if (hash == std::wstring::npos || key.substr(0, key.find(L'#')) != pending_.substr(0, hash) ||
-            std::find(superseded_.begin(), superseded_.end(), key) != superseded_.end()) return false;
-    }
+    // A late SourceChanged for another chapter on the same page must
+    // not release the new tab or replace its address.
+    if (key.empty() || key != pending_) return false;
     ClearPending();
     return true;
 }

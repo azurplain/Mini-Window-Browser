@@ -256,6 +256,7 @@ private:
     bool NavigateTo(const std::wstring& url, NavigationOrigin origin = NavigationOrigin::User);
     void BeginContentWait();
     void EndContentWait();
+    void InvalidateLoadingIndicator();
     void ToggleHidden();
     void SetHidden(bool hidden);
     void ToggleImmersion();
@@ -408,6 +409,7 @@ private:
     NOTIFYICONDATAW trayData_{};
 
     AppState state_;
+    BookmarkIndex bookmarkIndex_;
     ConfigStore config_;
     SessionWriter sessionWriter_{config_};
     LogStore logs_{config_.Path()};
@@ -473,12 +475,13 @@ private:
     bool smokeNavigationComplete_ = false;
 #endif
     bool updatingSettingsControls_ = false;
-    bool waitingForTabContent_ = false;
+    TabLoadIndicator tabLoad_;
     bool contentProbePending_ = false;
     UINT64 contentProbeSerial_ = 0;
     bool minimized_ = false;
     NavigationTracker navigation_;
     UINT_PTR tabRevision_ = 1;
+    BrowserCommandQueue browserCommands_;
     std::deque<DeferredPageAction> pendingPageActions_;
     struct BrowserError {
         UINT64 generation;
@@ -491,11 +494,10 @@ private:
     void QueueBrowserError(const wchar_t* title, const wchar_t* message, HRESULT result = S_OK);
     void ShowNextBrowserError();
     void QueuePageAction(int closeIndex, std::wstring url = {});
-    OneShotDeadline waitDeadline_, healthDeadline_, probeDeadline_;
+    OneShotDeadline healthDeadline_, probeDeadline_;
     UINT64 fullscreenSerial_ = 0;
     void CancelHealthCheck();
     void ScheduleHealthCheck(UINT retryDelay = 0);
-    ULONGLONG contentWaitStartedAt_ = 0;
     struct Placement {
         HWND window = nullptr;
         RECT before{}, after{};

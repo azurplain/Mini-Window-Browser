@@ -3,6 +3,7 @@
 #include "AppModel.h"
 
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,6 +21,29 @@ struct OneShotDeadline {
         Cancel();
         return true;
     }
+};
+
+// One visible loading stripe for a burst of tab switches. Begin/End
+// return true only when the toolbar actually needs a new appearance.
+class TabLoadIndicator {
+public:
+    bool Active() const { return deadline_.due != 0; }
+    bool Begin(ULONGLONG now, UINT delay) {
+        const bool show = !Active();
+        started_ = now;
+        deadline_.Arm(now, delay);
+        return show;
+    }
+    bool TimedOut(ULONGLONG now) const { return deadline_.Ready(now); }
+    ULONGLONG Elapsed(ULONGLONG now) const { return Active() && now >= started_ ? now - started_ : 0; }
+    bool End() {
+        if (!Active()) return false;
+        deadline_.Cancel();
+        return true;
+    }
+private:
+    OneShotDeadline deadline_;
+    ULONGLONG started_ = 0;
 };
 
 // Only selection changes are coalesced. A tab edit or any other full save
@@ -188,6 +212,15 @@ private:
     std::vector<std::wstring> superseded_;
 };
 
+// A synchronous WebView call can pump messages. A new controller may reuse
+// a document number, and a new request may reuse exactly the same URL.
+struct NavigationStamp {
+    UINT64 generation, revision;
+    bool Current(UINT64 host, const NavigationTracker& nav) const {
+        return generation == host && revision == nav.revision;
+    }
+};
+
 // Only the latest close operation is kept, in memory. No history is written
 // to config.ini or the log. The saved indexes remain useful for bulk undo.
 struct LastClosedTabs {
@@ -204,6 +237,54 @@ struct LastClosedTabs {
 enum class BrowserCommand { None, Address, NewTab, CloseTab, Reopen, Next, Previous };
 BrowserCommand LocalBrowserCommand(UINT key, UINT modifiers,
     const std::array<HotkeyBinding, kHotkeyCount>& bindings);
+
+// WebView accelerators must return before changing the focused page. Only
+// adjacent relative steps can share a message. A close/new command is a barrier.
+class BrowserCommandQueue {
+public:
+    struct Entry {
+        UINT_PTR ticket, revision;
+        BrowserCommand command;
+        int target;
+    };
+
+    static int Step(BrowserCommand command, int index, int count) {
+        if (count < 2 || index < 0 || index >= count) return -1;
+        if (command == BrowserCommand::Next) return index + 1 == count ? 0 : index + 1;
+        if (command == BrowserCommand::Previous) return index ? index - 1 : count - 1;
+        return -1;
+    }
+
+    template<class Post>
+    bool Request(BrowserCommand command, int index, int count, UINT_PTR revision, Post post) {
+        if (command == BrowserCommand::None) return false;
+        const int target = Step(command, index, count);
+        if (target >= 0 && !pending_.empty()) {
+            auto& last = pending_.back();
+            if (last.revision == revision && last.target >= 0) {
+                last.target = Step(command, last.target, count);
+                return true;
+            }
+        }
+        pending_.push_back({++serial_, revision, command, target});
+        if (post(serial_)) return true;
+        pending_.pop_back();
+        return false;
+    }
+
+    std::optional<Entry> Take(UINT_PTR ticket, UINT_PTR revision) {
+        if (pending_.empty() || pending_.front().ticket != ticket) return std::nullopt;
+        std::optional<Entry> result;
+        if (pending_.front().revision == revision) result.emplace(pending_.front());
+        pending_.pop_front();
+        return result;
+    }
+    void Cancel() { pending_.clear(); }
+
+private:
+    std::deque<Entry> pending_;
+    UINT_PTR serial_ = 0;
+};
 
 struct DeferredPageAction {
     UINT64 generation;

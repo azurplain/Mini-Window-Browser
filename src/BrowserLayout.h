@@ -180,6 +180,16 @@ inline int FirstVisibleTab(int count, int selected, int slots, int previous) {
     return std::clamp(previous, std::max(0, selected - slots + 1), std::min(selected, count - slots));
 }
 
+// Native tab controls may scroll items into view on selection. Only
+// invalidate two cells if both occupied the same pixels before and after.
+struct TabSelectionRects {
+    RECT previous{}, next{};
+    bool Stable(const TabSelectionRects& after) const {
+        return !IsRectEmpty(&previous) && !IsRectEmpty(&next) &&
+               EqualRect(&previous, &after.previous) && EqualRect(&next, &after.next);
+    }
+};
+
 struct TabParts {
     RECT body{}, title{}, close{};
 };

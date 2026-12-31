@@ -350,6 +350,64 @@ bool ResizeFrames(ThemeManager& theme, UINT dpi, int state, int& comparisons) {
     return true;
 }
 
+// Simulate the native control's two disjoint update rectangles. The target
+// and the full reference share the production brush, atlas and text path.
+bool TabSelectionFrames(ThemeManager& theme, UINT dpi, int& frames, int& cells) {
+    const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
+    constexpr int count = 7;
+    for (int dip : {56, 104, 156}) {
+        const int width = px(dip), height = px(32);
+        const int strip = width * count + px(8);
+        Canvas actual(strip, height), full(strip, height);
+        if (!actual.old || !full.old) return false;
+        const auto slot = [&](int i) -> RECT {
+            const int left = px(3) + i * width;
+            return {left, px(2), left + width, px(29)};
+        };
+        const auto draw = [&](HDC dc, int selected) {
+            int painted = 0;
+            theme.PaintBuffered(dc, strip, height, [&](HDC surface) {
+                theme.FillBackground(surface, {0, 0, strip, height}, theme.Palette().chrome);
+                DRAWITEMSTRUCT item{};
+                item.hDC = surface;
+                for (int i = 0; i < count; ++i) {
+                    item.rcItem = slot(i);
+                    if (!RectVisible(dc, &item.rcItem)) continue;
+                    item.itemState = i == 3 ? ODS_HOTLIGHT : 0;
+                    theme.DrawTab(item, i % 2 ? L"参考网页 · 标签" : L"video / 123", i == selected, dpi, i == 3);
+                    ++painted;
+                }
+            });
+            return painted;
+        };
+        int selected = 0;
+        if (draw(actual.dc, selected) != count) return false;
+        for (int next : {1, 6, 0, 3, 5, 2, 4, 0}) {
+            const TabSelectionRects dirty{slot(selected), slot(next)};
+            if (!dirty.Stable({slot(selected), slot(next)})) return false;
+            const HRGN a = CreateRectRgnIndirect(&dirty.previous), b = CreateRectRgnIndirect(&dirty.next);
+            const bool clipped = a && b && CombineRgn(a, a, b, RGN_OR) != ERROR &&
+                                 SelectClipRgn(actual.dc, a) != ERROR;
+            if (a) DeleteObject(a);
+            if (b) DeleteObject(b);
+            if (!clipped) return false;
+            const int painted = draw(actual.dc, next);
+            SelectClipRgn(actual.dc, nullptr);
+            if (draw(full.dc, next) != count) return false;
+            GdiFlush();
+            if (painted != 2 || std::memcmp(actual.pixels, full.pixels, strip * height * sizeof(DWORD))) {
+                std::cout << "FAIL tab selection dpi=" << dpi << " width=" << width
+                          << " old=" << selected << " next=" << next << " cells=" << painted << '\n';
+                return false;
+            }
+            selected = next;
+            cells += painted;
+            ++frames;
+        }
+    }
+    return true;
+}
+
 bool BufferedControls(ThemeManager& theme) {
     Canvas canvas(240, 54), reference(240, 54);
     if (!canvas.old || !reference.old) return false;
@@ -407,7 +465,7 @@ bool ReleasedSurfaces() {
 
 bool Run(const std::filesystem::path& out) {
     ThemeManager theme;
-    int runs = 0, comparisons = 0;
+    int runs = 0, comparisons = 0, tabFrames = 0, tabCells = 0;
     bool ok = true;
     for (bool dark : {false, true}) {
         theme.SetMode(dark ? ThemeMode::Dark : ThemeMode::Light);
@@ -418,8 +476,10 @@ bool Run(const std::filesystem::path& out) {
         std::cout << (dark ? "dark" : "light") << " minimum_contrast=" << minimum << '\n';
         ok &= minimum >= 4.5;
         ok &= BufferedControls(theme);
-        for (UINT dpi : {96u, 108u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 384u})
+        for (UINT dpi : {96u, 108u, 120u, 144u, 168u, 192u, 216u, 240u, 288u, 384u}) {
+            ok &= TabSelectionFrames(theme, dpi, tabFrames, tabCells);
             for (int state : {0, 1, 2}) ok &= ResizeFrames(theme, dpi, state, comparisons);
+        }
         for (auto dpi : {96u, 120u, 144u, 168u, 192u, 240u}) {
             for (int dip : {160, 245, 320, 479, 480, 650, 900}) {
                 for (int state : {0, 1, 2}) {
@@ -436,6 +496,8 @@ bool Run(const std::filesystem::path& out) {
     }
     std::cout << "memory surfaces=" << runs << " passed=" << ok << std::endl;
     std::cout << "partial_vs_full_frames=" << comparisons << " passed=" << ok << std::endl;
+    std::cout << "tab_selection_frames=" << tabFrames << " cells=" << tabCells
+              << " reference_cells=" << tabFrames * 7 << " passed=" << ok << std::endl;
     ok &= MeasureLabels();
     ok &= ReleasedSurfaces();
     // After both palettes and all fonts have been drawn, repeat the same

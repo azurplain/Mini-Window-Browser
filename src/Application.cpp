@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test3LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.3-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test3";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.3-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test3LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.3-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test3Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.3-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -336,6 +336,7 @@ bool Application::Initialize(HINSTANCE instance, int showCommand) {
         " auto_cleanup=" + std::to_string(state_.settings.autoCleanLogs ? 1 : 0) +
         " retention_days=" + std::to_string(state_.settings.logRetentionDays) +
         " check_seconds=" + std::to_string(state_.settings.blankPageCheckSeconds));
+    bookmarkIndex_.Rebuild(state_.bookmarks);
     for (const TabData& tab : state_.tabs) {
         if (!tab.url.empty() && !IsPlaceholderTabTitle(tab.title)) {
             knownPageTitles_[NormalizeComparableUrl(tab.url)] = tab.title;
@@ -864,6 +865,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_ACTIVATE:
         if (inputGuardStarted_) PostMessageW(window, kMessageInputFocusChanged, 0, 0);
         if (LOWORD(wParam) == WA_INACTIVE) {
+            browserCommands_.Cancel();
             focusDeadline_ = 0;
             KillTimer(window, kReturnFocusTimer);
         } else {
@@ -1004,19 +1006,17 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
             if (foregroundChanged) windowModes_.ReassertTopmost();
         }
         else if (wParam == kContentWaitTimerId) {
-            if (!waitDeadline_.Consume(GetTickCount64())) return 0;
-            // This is only a configurable UI loading-indicator timeout,
-            // not an automatic reload. A separate timer probes even when
-            // ContentLoading arrived, because rendering can still be stuck.
-            const bool timedOut = waitingForTabContent_;
-            if (timedOut) {
-                logs_.Write("navigation.wait_timeout",
-                    "generation=" + std::to_string(webViewGeneration_) +
-                    " elapsed_ms=" + std::to_string(GetTickCount64() - contentWaitStartedAt_) +
-                    " check_seconds=" + std::to_string(state_.settings.blankPageCheckSeconds));
-            }
+            const auto now = GetTickCount64();
+            if (!tabLoad_.TimedOut(now)) return 0;
+            // This deadline only dismisses the indicator. A separate probe
+            // checks responsiveness even after ContentLoading arrives.
+            logs_.Write("navigation.wait_timeout",
+                "generation=" + std::to_string(webViewGeneration_) +
+                " elapsed_ms=" + std::to_string(tabLoad_.Elapsed(now)) +
+                " check_seconds=" + std::to_string(state_.settings.blankPageCheckSeconds));
+            const NavigationStamp timedOut{webViewGeneration_, navigation_.revision};
             EndContentWait();
-            if (timedOut && state_.currentTabIndex >= 0 &&
+            if (timedOut.Current(webViewGeneration_, navigation_) && state_.currentTabIndex >= 0 &&
                 state_.currentTabIndex < static_cast<int>(state_.tabs.size())) {
                 TabData& tab = state_.tabs[static_cast<size_t>(state_.currentTabIndex)];
                 if (IsPlaceholderTabTitle(tab.title)) UpdateCurrentTabTitle(SuggestedTitleForUrl(tab.url));
@@ -1093,10 +1093,15 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
         }
         return 0;
     }
-    case kBrowserCommandMessage:
-        if (wParam == tabRevision_ && GetForegroundWindow() == window && !windowModes_.IsImmersive())
-            RunBrowserCommand(static_cast<BrowserCommand>(lParam));
+    case kBrowserCommandMessage: {
+        const auto entry = browserCommands_.Take(wParam, tabRevision_);
+        if (entry && !shuttingDown_ && GetForegroundWindow() == window &&
+            !windowModes_.IsImmersive() && !windowModes_.IsHidden()) {
+            if (entry->target >= 0) SwitchTab(entry->target);
+            else RunBrowserCommand(entry->command);
+        }
         return 0;
+    }
     case kShowExistingInstance:
         RestoreFromUserAction();
         return 0;
@@ -1135,7 +1140,7 @@ LRESULT Application::HandleMainMessage(HWND window, UINT message, WPARAM wParam,
     case WM_APP + 72:
         if (wParam) NavigateTo(L"file:///" +
             (config_.Path().parent_path() / L"zoom-smoke.html").generic_wstring(), NavigationOrigin::TabSwitch);
-        return webViewReady_ && smokeNavigationComplete_ && !waitingForTabContent_;
+        return webViewReady_ && smokeNavigationComplete_ && !tabLoad_.Active();
     case WM_APP + 73:
         RecreateWebView();
         return 0;
@@ -1174,7 +1179,7 @@ void Application::PaintMainWindow() {
     if (background.top < chromeHeight_ && !windowModes_.IsImmersive()) {
         RECT client{};
         GetClientRect(mainWindow_, &client);
-        theme_.DrawBrowserFrame(dc, client.right, layout_, dpi_, GetFocus() == addressEdit_, waitingForTabContent_);
+        theme_.DrawBrowserFrame(dc, client.right, layout_, dpi_, GetFocus() == addressEdit_, tabLoad_.Active());
         background.top = chromeHeight_;
     }
     if (!IsRectEmpty(&background)) theme_.FillBackground(dc, background, theme_.Palette().window);
@@ -1204,7 +1209,9 @@ void Application::PaintTabStrip(HWND window, HDC dc) {
         const int count = std::min(layout_.slots, TabCtrl_GetItemCount(window));
         for (int slot = 0; slot < count; ++slot) {
             item.itemID = slot;
-            if (TabCtrl_GetItemRect(window, slot, &item.rcItem) && RectVisible(surface, &item.rcItem))
+            // The destination retains the holes between disjoint dirty cells.
+            // The memory surface only has their bounding rectangle.
+            if (TabCtrl_GetItemRect(window, slot, &item.rcItem) && RectVisible(dc, &item.rcItem))
                 DrawTabSlot(item);
         }
         if (font) SelectObject(surface, font);
@@ -1648,7 +1655,10 @@ void Application::ConfigureWebViewEvents() {
                         COREWEBVIEW2_PHYSICAL_KEY_STATUS status{};
                         if (command != BrowserCommand::None &&
                             ((SUCCEEDED(args->get_PhysicalKeyStatus(&status)) && status.WasKeyDown) ||
-                             PostMessageW(mainWindow_, kBrowserCommandMessage, tabRevision_, static_cast<LPARAM>(command))))
+                             browserCommands_.Request(command, state_.currentTabIndex,
+                                 static_cast<int>(state_.tabs.size()), tabRevision_, [this](UINT_PTR ticket) {
+                                     return PostMessageW(mainWindow_, kBrowserCommandMessage, ticket, 0) != FALSE;
+                                 })))
                             args->put_Handled(TRUE);
                     }
                     return S_OK;
@@ -1672,7 +1682,7 @@ void Application::ConfigureWebViewEvents() {
                 }
                 const bool alreadyScheduled = (navigation_.awaitingStart || redirected) && healthDeadline_.due;
                 if (!navigation_.Started(navigationId, redirected != FALSE,
-                                          uri ? NormalizeComparableUrl(uri.get()) : std::wstring{})) {
+                                          uri ? NavigationUrlKey(uri.get()) : std::wstring{})) {
                     logs_.Write("navigation.start.superseded", "id=" + std::to_string(navigationId));
                     return S_OK;
                 }
@@ -1699,7 +1709,7 @@ void Application::ConfigureWebViewEvents() {
                     "generation=" + std::to_string(webViewGeneration_) +
                     " id=" + std::to_string(navigationId));
                 if (!navigation_.Committed(navigationId)) return S_OK;
-                if (waitingForTabContent_) EndContentWait();
+                EndContentWait();
                 return S_OK;
             }).Get(), &contentLoadingToken_);
     webView_->add_NavigationCompleted(
@@ -1721,23 +1731,22 @@ void Application::ConfigureWebViewEvents() {
                     " web_error=" + std::to_string(static_cast<int>(errorStatus)));
                 if (!navigation_.Committed(navigationId)) return S_OK;
                 if (!succeeded && errorStatus == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
-                    if (waitingForTabContent_) EndContentWait();
+                    EndContentWait();
                     return S_OK;
                 }
 #ifdef XIAOCHUANG_SMOKE_TEST
                 smokeNavigationComplete_ = true;
 #endif
-                if (waitingForTabContent_) {
-                    EndContentWait();
-                }
-                const auto revision = navigation_.revision;
+                const NavigationStamp page{generation, navigation_.revision};
+                EndContentWait();
+                if (!page.Current(webViewGeneration_, navigation_)) return S_OK;
                 wil::unique_cotaskmem_string source;
                 if (webView_ && SUCCEEDED(webView_->get_Source(&source)) && source &&
-                    generation == webViewGeneration_ && revision == navigation_.revision)
+                    page.Current(webViewGeneration_, navigation_))
                     UpdateCurrentTabUrl(source.get());
                 wil::unique_cotaskmem_string title;
                 if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title &&
-                    generation == webViewGeneration_ && revision == navigation_.revision)
+                    page.Current(webViewGeneration_, navigation_))
                     UpdateCurrentTabTitle(title.get());
                 return S_OK;
             }).Get(), &navigationCompletedToken_);
@@ -1748,13 +1757,15 @@ void Application::ConfigureWebViewEvents() {
                 BOOL newDocument = TRUE;
                 if (args) args->get_IsNewDocument(&newDocument);
                 if (newDocument && !navigation_.ReadyForPageEvents()) return S_OK;
-                const auto revision = navigation_.revision;
+                const NavigationStamp page{generation, navigation_.revision};
                 wil::unique_cotaskmem_string source;
                 if (!webView_ || FAILED(webView_->get_Source(&source)) || !source ||
-                    generation != webViewGeneration_ || revision != navigation_.revision) return S_OK;
-                if (!newDocument && !navigation_.SameDocument(NormalizeComparableUrl(source.get()))) return S_OK;
-                if (waitingForTabContent_) EndContentWait();
-                UpdateCurrentTabUrl(source.get());
+                    !page.Current(webViewGeneration_, navigation_)) return S_OK;
+                if (!navigation_.ReadyForPageEvents() &&
+                    (newDocument || !navigation_.SameDocument(NavigationUrlKey(source.get())))) return S_OK;
+                EndContentWait();
+                if (page.Current(webViewGeneration_, navigation_))
+                    UpdateCurrentTabUrl(source.get());
                 return S_OK;
             }).Get(), &sourceChangedToken_);
     webView_->add_DocumentTitleChanged(
@@ -1762,10 +1773,10 @@ void Application::ConfigureWebViewEvents() {
             [this, generation](ICoreWebView2*, IUnknown*) -> HRESULT {
                 if (shuttingDown_ || generation != webViewGeneration_) return S_OK;
                 if (!navigation_.ReadyForPageEvents()) return S_OK;
-                const auto revision = navigation_.revision;
+                const NavigationStamp page{generation, navigation_.revision};
                 wil::unique_cotaskmem_string title;
                 if (webView_ && SUCCEEDED(webView_->get_DocumentTitle(&title)) && title &&
-                    generation == webViewGeneration_ && revision == navigation_.revision) {
+                    page.Current(webViewGeneration_, navigation_)) {
                     UpdateCurrentTabTitle(title.get());
                 }
                 return S_OK;
@@ -2233,6 +2244,7 @@ void Application::RequestWebViewRecovery(WebViewRecovery::Cause cause) {
 
 void Application::CancelHealthCheck() {
     recovery_.CancelTimeout();
+    if (!healthDeadline_.due && !probeDeadline_.due && !contentProbePending_) return;
     if (mainWindow_ && healthDeadline_.due) KillTimer(mainWindow_, kContentHealthTimerId);
     if (mainWindow_ && probeDeadline_.due) KillTimer(mainWindow_, kContentProbeTimerId);
     healthDeadline_.Cancel();
@@ -2322,12 +2334,10 @@ void Application::CloseWebView() {
     navigation_ = {};
     SetVideoSnapshot();
     pendingPageActions_.clear();
+    browserCommands_.Cancel();
     browserErrors_.clear();
     CancelHealthCheck();
-    waitDeadline_.Cancel();
-    if (mainWindow_) KillTimer(mainWindow_, kContentWaitTimerId);
-    waitingForTabContent_ = false;
-    contentWaitStartedAt_ = 0;
+    if (tabLoad_.End() && mainWindow_) KillTimer(mainWindow_, kContentWaitTimerId);
     webZoom_.Detach();
 #ifdef XC_VISUAL
     visualHost_.Reset();
@@ -2435,12 +2445,13 @@ void Application::ActivateTab(int index) {
         " count=" + std::to_string(state_.tabs.size()));
     if (index != state_.currentTabIndex) ++tabRevision_;
     state_.currentTabIndex = index;
+    const auto selection = tabRevision_;
     SyncTabStrip();
-    const TabData& tab = state_.tabs[static_cast<size_t>(index)];
     SyncAddress(true);
     RefreshWindowCaption();
     UpdateBookmarkStar();
-    if (webViewReady_) NavigateTo(tab.url, NavigationOrigin::TabSwitch);
+    if (shuttingDown_ || selection != tabRevision_) return;
+    if (webViewReady_) NavigateTo(CurrentUrl(), NavigationOrigin::TabSwitch);
     else recovery_.Resume(); // During bootstrap, the model already points at the user's new page.
 }
 
@@ -2505,10 +2516,19 @@ void Application::SyncTabStrip() {
     const int selected = state_.currentTabIndex - start;
     const int existing = TabCtrl_GetItemCount(tabControl_);
     const bool refresh = tabItemsDirty_ || firstTab_ != start;
-    if (!refresh && existing == slots && TabCtrl_GetCurSel(tabControl_) == selected) return;
+    const bool selectionOnly = !refresh && existing == slots;
+    const int previous = selectionOnly ? TabCtrl_GetCurSel(tabControl_) : -1;
+    if (selectionOnly && previous == selected) return;
+    const auto measure = [&]() -> TabSelectionRects {
+        TabSelectionRects r;
+        if (previous < 0 || !TabCtrl_GetItemRect(tabControl_, previous, &r.previous) ||
+            !TabCtrl_GetItemRect(tabControl_, selected, &r.next)) return {};
+        return r;
+    };
+    const auto before = measure();
     syncingTabs_ = true;
     firstTab_ = start;
-    if (refresh || existing != slots) {
+    if (!selectionOnly) {
         if (hints_ && hotTabSlot_ >= 0) SendMessageW(hints_, TTM_POP, 0, 0);
         hotTabSlot_ = -1;
         hotTabClose_ = false;
@@ -2531,9 +2551,14 @@ void Application::SyncTabStrip() {
         }
         tabItemsDirty_ = !ok;
     }
-    if (TabCtrl_GetCurSel(tabControl_) != selected) TabCtrl_SetCurSel(tabControl_, selected);
+    if (selectionOnly || TabCtrl_GetCurSel(tabControl_) != selected) TabCtrl_SetCurSel(tabControl_, selected);
     syncingTabs_ = false;
-    InvalidateRect(tabControl_, nullptr, FALSE);
+    if (selectionOnly && before.Stable(measure())) {
+        InvalidateRect(tabControl_, &before.previous, FALSE);
+        InvalidateRect(tabControl_, &before.next, FALSE);
+    } else {
+        InvalidateRect(tabControl_, nullptr, FALSE);
+    }
 }
 
 void Application::ShowTabList(HWND anchor, bool compact) {
@@ -2690,7 +2715,7 @@ void Application::RunBrowserCommand(BrowserCommand command) {
     case BrowserCommand::Reopen: ReopenTabs(); break;
     case BrowserCommand::Next:
     case BrowserCommand::Previous:
-        if (count > 1) SwitchTab((state_.currentTabIndex + (command == BrowserCommand::Next ? 1 : count - 1)) % count);
+        if (count > 1) SwitchTab(BrowserCommandQueue::Step(command, state_.currentTabIndex, count));
         break;
     default: break;
     }
@@ -2731,9 +2756,7 @@ void Application::NavigateAddressBar() {
 }
 
 void Application::UpdateBookmarkStar() {
-    const std::wstring target = NormalizeComparableUrl(CurrentUrl());
-    const bool exists = std::any_of(state_.bookmarks.begin(), state_.bookmarks.end(),
-        [&](const Bookmark& bookmark) { return NormalizeComparableUrl(bookmark.url) == target; });
+    const bool exists = bookmarkIndex_.Find(CurrentUrl()) >= 0;
     const wchar_t* text = exists ? L"★" : L"☆";
     if (WindowText(starButton_) != text) SetWindowTextW(starButton_, text);
 }
@@ -2741,14 +2764,14 @@ void Application::UpdateBookmarkStar() {
 void Application::ToggleCurrentBookmark() {
     const std::wstring url = CurrentUrl();
     if (url.empty()) return;
-    const std::wstring target = NormalizeComparableUrl(url);
-    const auto iterator = std::find_if(state_.bookmarks.begin(), state_.bookmarks.end(),
-        [&](const Bookmark& bookmark) { return NormalizeComparableUrl(bookmark.url) == target; });
-    if (iterator == state_.bookmarks.end()) {
+    const int removed = bookmarkIndex_.Find(url);
+    if (removed < 0) {
         state_.bookmarks.push_back({CurrentTitle().empty() ? url : CurrentTitle(), url});
     } else {
-        const int removed = static_cast<int>(iterator - state_.bookmarks.begin());
-        state_.bookmarks.erase(iterator);
+        state_.bookmarks.erase(state_.bookmarks.begin() + removed);
+    }
+    bookmarkIndex_.Rebuild(state_.bookmarks);
+    if (removed >= 0) {
         const bool clear = selectedBookmark_ == removed;
         selectedBookmark_ = SelectionAfterRemoval(selectedBookmark_, removed);
         if (clear && bookmarkWindow_) {
@@ -2804,7 +2827,13 @@ bool Application::NavigateTo(const std::wstring& url, NavigationOrigin origin) {
     ++fullscreenSerial_;
     if (origin != NavigationOrigin::Bootstrap) recovery_.Resume();
     CancelHealthCheck();
-    if (waitingForTabContent_) EndContentWait();
+    const auto view = webView_;
+    const bool ready = view && webViewReady_;
+    if (ready) navigation_.Requested(NavigationUrlKey(normalized));
+    const NavigationStamp request{webViewGeneration_, navigation_.revision};
+    const auto superseded = [&] { return shuttingDown_ || !request.Current(webViewGeneration_, navigation_); };
+    if (origin != NavigationOrigin::TabSwitch || !ready) EndContentWait();
+    if (superseded()) return true;
     if (statsDeadline_.due || !videoSnapshot_.empty()) SetVideoSnapshot();
     logs_.Write("navigation.requested",
         "generation=" + std::to_string(webViewGeneration_) +
@@ -2813,26 +2842,32 @@ bool Application::NavigateTo(const std::wstring& url, NavigationOrigin origin) {
         " ready=" + std::to_string(webViewReady_ ? 1 : 0));
     // During bootstrap the model is authoritative. FinishInitialNavigation
     // will open the latest tab after the bridge has been registered.
-    if (webView_ && webViewReady_) {
+    if (ready) {
         if (origin == NavigationOrigin::TabSwitch) {
             if (windowModes_.IsWebFullscreen()) {
                 ExecuteScript(L"if(document.fullscreenElement) document.exitFullscreen();");
+                if (superseded()) return true;
                 windowModes_.LeaveWebFullscreen();
+                if (superseded()) return true;
                 hotkeys_.SetImmersiveWebFullscreen(false);
             }
             // Navigate replaces the pending navigation itself. Calling Stop first can
             // race its completion events against the new tab's navigation.
             BeginContentWait();
         }
-        navigation_.Requested(NormalizeComparableUrl(normalized));
+        if (superseded()) return true;
         ScheduleHealthCheck();
-        const HRESULT result = webView_->Navigate(normalized.c_str());
+        const HRESULT result = view->Navigate(normalized.c_str());
+        // A nested request owns the address, loading stripe and health check
+        // even if this earlier call returned a synchronous failure.
+        if (superseded()) return true;
         if (FAILED(result)) {
             navigation_.ClearPending();
             CancelHealthCheck();
             logs_.Write("navigation.submit_failed",
                 "hr=" + std::to_string(static_cast<unsigned long>(result)));
             EndContentWait();
+            if (superseded()) return true;
             QueueBrowserError(L"导航失败", L"无法打开该地址。", result);
             return false;
         }
@@ -2845,39 +2880,33 @@ bool Application::NavigateTo(const std::wstring& url, NavigationOrigin origin) {
 }
 
 void Application::BeginContentWait() {
-    waitingForTabContent_ = true;
-    contentWaitStartedAt_ = GetTickCount64();
-    // Never conceal the shared WebView while navigating. The user-configured
-    // one-shot timeout only clears the loading indicator, not the page.
-    const UINT delayMs = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
-    if (SetTimer(mainWindow_, kContentWaitTimerId, delayMs, nullptr))
-        waitDeadline_.Arm(contentWaitStartedAt_, delayMs);
-    else EndContentWait();
-    RECT indicator{};
-    GetClientRect(mainWindow_, &indicator);
-    indicator.top = chromeHeight_ - Scale(2);
-    indicator.bottom = chromeHeight_;
-    InvalidateRect(mainWindow_, &indicator, FALSE);
+    // Resetting the existing timer keeps a pending tab switch visible. Never
+    // hide the shared WebView or clear the stripe between two requests.
+    const UINT delay = static_cast<UINT>(state_.settings.blankPageCheckSeconds * 1000);
+    const auto now = GetTickCount64();
+    if (!SetTimer(mainWindow_, kContentWaitTimerId, delay, nullptr)) {
+        EndContentWait();
+        return;
+    }
+    if (tabLoad_.Begin(now, delay)) InvalidateLoadingIndicator();
 }
 
 void Application::EndContentWait() {
-    waitDeadline_.Cancel();
+    if (!tabLoad_.End()) return;
     if (mainWindow_) KillTimer(mainWindow_, kContentWaitTimerId);
-    const bool wasWaiting = waitingForTabContent_;
-    waitingForTabContent_ = false;
-    contentWaitStartedAt_ = 0;
+    logs_.Write("navigation.wait_ended",
+        "generation=" + std::to_string(webViewGeneration_));
+    InvalidateLoadingIndicator();
     SyncWebViewVisibility();
-    if (wasWaiting) {
-        logs_.Write("navigation.wait_ended",
-            "generation=" + std::to_string(webViewGeneration_));
-        if (mainWindow_) {
-            RECT indicator{};
-            GetClientRect(mainWindow_, &indicator);
-            indicator.top = chromeHeight_ - Scale(2);
-            indicator.bottom = chromeHeight_;
-            InvalidateRect(mainWindow_, &indicator, FALSE);
-        }
-    }
+}
+
+void Application::InvalidateLoadingIndicator() {
+    if (!mainWindow_ || windowModes_.IsImmersive()) return;
+    RECT indicator{};
+    if (!GetClientRect(mainWindow_, &indicator)) return;
+    indicator.top = chromeHeight_ - Scale(2);
+    indicator.bottom = chromeHeight_;
+    InvalidateRect(mainWindow_, &indicator, FALSE);
 }
 
 void Application::ToggleHidden() {
@@ -3029,7 +3058,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.3");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.4");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -3762,7 +3791,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5.2-test.3\n\n"
+                L"小窗浏览器 v1.5.2-test.4\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",
@@ -4061,6 +4090,7 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
                 state_.bookmarks.push_back(std::move(value));
                 selectedBookmark_ = static_cast<int>(state_.bookmarks.size()) - 1;
             }
+            bookmarkIndex_.Rebuild(state_.bookmarks);
             if (GetWindowTextLengthW(bookmarkControls_.search)) SetWindowTextW(bookmarkControls_.search, L"");
             else RebuildBookmarkList();
             LoadSelectedBookmark();
@@ -4072,6 +4102,7 @@ LRESULT Application::HandleBookmarkMessage(HWND window, UINT message, WPARAM wPa
             if (MessageBoxW(window, L"删除选中的书签？", L"删除书签",
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES && index == selectedBookmark_) {
                 state_.bookmarks.erase(state_.bookmarks.begin() + index);
+                bookmarkIndex_.Rebuild(state_.bookmarks);
                 NewBookmark(false);
                 RebuildBookmarkList();
                 UpdateBookmarkStar();

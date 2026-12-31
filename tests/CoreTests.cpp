@@ -84,6 +84,34 @@ void TestNavigationInput() {
           L"比较网址时不变更用户信息大小写");
 }
 
+void TestBookmarkIndex() {
+    using namespace xiaochuang;
+    BookmarkIndex index;
+    Check(index.Find(L"https://docs.test") == -1, L"空书签列表不显示星标");
+    std::vector<Bookmark> rows{
+        {L"先", L"HTTPS://Docs.Test/"},
+        {L"中", L"https://docs.test/Ab?x=Y#Z"},
+        {L"后", L"https://docs.test"}};
+    index.Rebuild(rows);
+    Check(index.Find(L"https://docs.test") == 0 && index.Find(L"https://DOCS.TEST/") == 0,
+          L"重复书签保留原列表第一次匹配的语义");
+    Check(index.Find(L"https://docs.test/Ab?x=Y#Z") == 1 &&
+          index.Find(L"https://docs.test/ab?x=Y#Z") == -1 &&
+          index.Find(L"https://docs.test/Ab?x=y#Z") == -1 &&
+          index.Find(L"https://docs.test/Ab?x=Y#z") == -1, L"星标仍区分路径、参数和锚点的大小写");
+    rows.erase(rows.begin());
+    index.Rebuild(rows);
+    Check(index.Find(L"https://docs.test") == 1 && index.Find(rows[0].url) == 0,
+          L"移除第一条重复书签后星标仍在，后续索引同步前移");
+    rows[1].url = L"https://docs.test/文档";
+    rows.push_back({L"本地", L"file:///D:/Notes/One.html"});
+    index.Rebuild(rows);
+    Check(index.Find(L"https://docs.test/") == -1 && index.Find(rows[1].url) == 1 &&
+          index.Find(rows[2].url) == 2, L"编辑、添加书签后移除旧地址并识别中文和本地文件");
+    index.Rebuild({});
+    Check(index.Find(rows[1].url) == -1, L"删除全部书签后无旧星标");
+}
+
 void TestBrowserLayout() {
     using namespace xiaochuang;
     bool toolbar = true, drag = true, tabs = true, close = true, layoutStable = true;
@@ -125,6 +153,20 @@ void TestBrowserLayout() {
           L"125% 缩放下正确选择紧凑工具栏");
     Check(FirstVisibleTab(100, 99, 4, 0) == 96 && FirstVisibleTab(5, 0, 4, 1) == 0 &&
           FirstVisibleTab(5, 4, 0, 1) == 0, L"标签首尾和极窄窗口");
+}
+
+void TestTabSelectionRects() {
+    using namespace xiaochuang;
+    const TabSelectionRects fixed{{0, 2, 120, 29}, {360, 2, 480, 29}};
+    auto shifted = fixed;
+    OffsetRect(&shifted.previous, -120, 0);
+    auto scaled = fixed;
+    scaled.next.bottom++;
+    Check(fixed.Stable(fixed) && !fixed.Stable(shifted) && !fixed.Stable(scaled),
+          L"原生标签选中时发生位移或高度改变，回退为整栏刷新");
+    const TabSelectionRects missing{fixed.previous, {}};
+    Check(!missing.Stable(missing) && !fixed.Stable({}) && !TabSelectionRects{}.Stable({}),
+          L"标签矩形缺失或无效时不跳过整栏刷新");
 }
 
 void TestClientResize() {
@@ -1075,6 +1117,113 @@ void TestTabSelectionSave() {
           L"保存后立即开始的新一轮切换不受旧计时器干扰");
 }
 
+void TestNavigationStamp() {
+    using namespace xiaochuang;
+    NavigationTracker nav;
+    nav.Requested(L"https://docs.test");
+    const NavigationStamp first{1, nav.revision};
+    Check(first.Current(1, nav) && nav.Started(41) && nav.Started(41, true) && first.Current(1, nav),
+          L"当前请求正常开始和重定向时保持有效");
+    nav.Requested(L"https://docs.test");
+    const NavigationStamp next{1, nav.revision};
+    Check(!first.Current(1, nav) && next.Current(1, nav) && !nav.Committed(41),
+          L"相同网址的后一次导航也能使前次返回值失效");
+    Check(nav.Started(42) && nav.Committed(42) && next.Current(1, nav) &&
+          nav.Started(43) && !next.Current(1, nav), L"网页主动跳转后，旧回调不再写入地址栏");
+    nav = {};
+    nav.Requested(L"https://docs.test");
+    Check(!first.Current(2, nav) && first.revision == nav.revision, L"重建后复用导航序号也不接受旧视图结果");
+}
+
+void TestTabLoadIndicator() {
+    xiaochuang::TabLoadIndicator load;
+    Check(!load.Active() && !load.End() && !load.TimedOut(9999), L"页面尚未等待时不刷新加载条");
+    int changes = 0;
+    for (int i = 0; i < 30; ++i)
+        changes += load.Begin(1000 + 40 * i, 5000);
+    Check(changes == 1 && load.Active() && !load.TimedOut(6000) && load.Elapsed(6000) == 3840,
+          L"连续切换只显示一次加载条，旧计时消息不提前清除");
+    Check(!load.TimedOut(7159) && load.TimedOut(7160), L"等待时间从最后一次切换重新计算");
+    changes += load.End();
+    changes += load.End();
+    std::cout << "tab_load_requests=30 indicator_changes=" << changes << std::endl;
+    Check(changes == 2 && !load.Active() && !load.TimedOut(9900) && !load.Elapsed(9900),
+          L"超时与内容到达只结束一次，加载条前后合计两次状态变化");
+    Check(load.Begin(10000, 2000) && load.End() && load.Begin(10100, 2500) &&
+          !load.TimedOut(12000) && load.TimedOut(12600), L"提前加载完成后下一轮等待与旧计时器隔离");
+}
+
+void TestQueuedTabCommands() {
+    using namespace xiaochuang;
+    using C = BrowserCommand;
+    constexpr UINT message = WM_APP + 81;
+    const HWND sink = CreateWindowExW(0, L"static", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                      nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(sink && !IsWindowVisible(sink), L"标签快捷键使用独立的仅消息窗口，不触发桌面输入");
+    if (!sink) return;
+    BrowserCommandQueue commands;
+    int posts = 0;
+    const auto post = [&](UINT_PTR ticket) {
+        ++posts;
+        return PostMessageW(sink, message, ticket, 0) != FALSE;
+    };
+    const auto take = [&](UINT_PTR revision) -> std::optional<BrowserCommandQueue::Entry> {
+        MSG event{};
+        if (!PeekMessageW(&event, sink, message, message, PM_REMOVE)) return std::nullopt;
+        return commands.Take(event.wParam, revision);
+    };
+    commands.Request(C::Next, 0, 5, 1, post);
+    commands.Request(C::Next, 0, 5, 1, post);
+    const auto twice = take(1);
+    Check(twice && twice->target == 2 && posts == 1 && !take(1),
+          L"网页连续两次 Ctrl+Tab 在分发前合并为一次切换，保留两步");
+    commands.Request(C::Previous, 0, 5, 2, post);
+    commands.Request(C::Next, 0, 5, 2, post);
+    const auto back = take(2);
+    Check(back && back->target == 0 && posts == 2, L"连续反向切换相互抵消，当前页面无须重新导航");
+
+    commands.Request(C::Previous, 0, 5, 3, post);
+    commands.Request(C::CloseTab, 0, 5, 3, post);
+    commands.Request(C::Next, 0, 5, 3, post);
+    const auto prior = take(3);
+    const auto staleClose = take(4);
+    const auto staleStep = take(4);
+    Check(posts == 5 && prior && prior->target == 4 && !staleClose && !staleStep,
+          L"切换不跨越关闭命令合并，标签版本改变后不能误关新页");
+    commands.Request(C::NewTab, 2, 5, 4, post);
+    commands.Cancel();
+    commands.Request(C::Address, 2, 5, 4, post);
+    const auto stale = take(4);
+    const auto fresh = take(4);
+    Check(!stale && fresh && fresh->command == C::Address && fresh->target < 0,
+          L"失焦或重建后旧消息不能消费重新排队的地址栏操作");
+    const bool failed = !commands.Request(C::Next, 1, 5, 4, [](UINT_PTR) { return false; });
+    commands.Request(C::Next, 1, 5, 4, post);
+    const auto retry = take(4);
+    Check(failed && retry && retry->target == 2, L"投递失败不残留快捷键步数");
+    bool exact = true;
+    int runs = 0;
+    for (int count : {2, 3, 5, 12, 30}) {
+        for (int current = 0; current < count; ++current) {
+            for (int mask = 0; mask < 256; ++mask) {
+                int expected = current;
+                const int before = posts;
+                for (int bit = 0; bit < 8; ++bit) {
+                    const bool forward = (mask & (1 << bit)) != 0;
+                    expected = (expected + (forward ? 1 : count - 1)) % count;
+                    exact &= commands.Request(forward ? C::Next : C::Previous, current, count, 5, post);
+                }
+                const auto received = take(5);
+                exact &= received && received->target == expected && posts == before + 1;
+                ++runs;
+            }
+        }
+    }
+    std::cout << "tab_cycle_sequences=" << runs << " steps=" << 8 * runs << " messages=" << posts - 8 << '\n';
+    Check(exact && posts == runs + 8 && !take(5), L"跨首尾正反向八步组合均只投递一次，结果与逐步切换一致");
+    DestroyWindow(sink);
+}
+
 void TestTabCommands() {
     using namespace xiaochuang;
     auto keys = DefaultHotkeys();
@@ -1399,6 +1548,33 @@ void TestAsyncGuards() {
     Check(!nav.Started(24, true) && !nav.Accepts(24), L"等待新地址时拒绝上页的重定向");
     nav.ClearPending();
     Check(nav.ReadyForPageEvents(), L"导航提交失败时恢复页面事件处理");
+    {
+        NavigationTracker anchors;
+        anchors.Started(37);
+        anchors.Committed(37);
+        anchors.Requested(L"https://docs.test/guide#next");
+        const auto request = anchors.revision;
+        const bool acceptedOld = anchors.SameDocument(L"https://docs.test/guide#old");
+        std::cout << "navigation_old_fragment_accepted=" << acceptedOld << std::endl;
+        Check(!acceptedOld && !anchors.ReadyForPageEvents() && !anchors.Accepts(37) &&
+              anchors.revision == request, L"同页旧锚点不能提前结束最新标签的加载保护");
+        Check(!anchors.SameDocument(L"https://docs.test/guide") &&
+              !anchors.SameDocument(L"https://docs.test/guide#Next") &&
+              anchors.SameDocument(L"https://docs.test/guide#next") && anchors.ReadyForPageEvents(),
+              L"区分锚点内容和大小写，正确的目标仍能结束等待");
+        anchors.Requested(NavigationUrlKey(L"https://docs.test/guide#第一 节"));
+        Check(!anchors.SameDocument(L"https://docs.test/guide#%E7%AC%AC%E4%BA%8C%20%E8%8A%82") &&
+              anchors.SameDocument(L"https://docs.test/guide#%E7%AC%AC%E4%B8%80%20%E8%8A%82"),
+              L"中文和空格可匹配浏览器编码后的锚点，其他章节不匹配");
+        anchors.Requested(NavigationUrlKey(L"https://docs.test/guide#"));
+        Check(!anchors.SameDocument(L"https://docs.test/guide#another") &&
+              anchors.SameDocument(L"https://docs.test/guide"), L"空锚点允许浏览器省略末尾井号");
+    }
+    Check(NavigationUrlKey(L"https://DOCS.TEST/中文#\U0001F642") ==
+          L"https://docs.test/%E4%B8%AD%E6%96%87#%F0%9F%99%82" &&
+          NavigationUrlKey(L"https://DOCS.TEST/#a#") == L"https://docs.test#a#" &&
+          NavigationUrlKey(L"https://A/#/docs") != NavigationUrlKey(L"https://a#%2Fdocs"),
+          L"导航比较兼容非基本平面字符，保留路由分隔符和锚点中的井号");
     Check(!IsCurrentFullscreenFit(5, 6, true, true), L"重新全屏后忽略旧比例");
     Check(!IsCurrentFullscreenFit(6, 6, false, true), L"退出全屏后忽略比例");
     Check(!IsCurrentFullscreenFit(6, 6, true, false), L"关闭适配后忽略迟到结果");
@@ -2181,7 +2357,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.2-test.3 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.2-test.4 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,
@@ -2229,7 +2405,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         return emit(MediaBridge::DiagnosticScript()) && emit(MediaBridge::FullscreenAspectScript()) ? 0 : 2;
     }
+    TestBookmarkIndex();
     TestBrowserLayout();
+    TestTabSelectionRects();
     TestClientResize();
     TestBrowserBounds();
     TestControllerUpdates();
@@ -2238,6 +2416,9 @@ int wmain(int argc, wchar_t** argv) {
     TestSettingsWheelBursts();
     TestSettingsResizing();
     TestLibrary();
+    TestNavigationStamp();
+    TestTabLoadIndicator();
+    TestQueuedTabCommands();
     TestTabCommands();
     TestSelectionPersistence();
     TestSaveNotification();

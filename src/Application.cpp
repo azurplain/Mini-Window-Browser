@@ -43,17 +43,17 @@ constexpr wchar_t kPresetWindowClass[] = L"XiaoChuangPresetsV14Smoke";
 constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.4-SmokeTest-SingleInstance";
 #else
 #if defined(XC_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4LocalC";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-LocalC-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152LocalC";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-LocalC-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL) && !defined(XC_LOCAL_HOST_TEST)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-SingleInstance";
 #elif defined(XC_WINDOW_TO_VISUAL)
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4LocalB";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-LocalB-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152LocalB";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-LocalB-SingleInstance";
 #else
-constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Test4Local";
-constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-test.4-Local-SingleInstance";
+constexpr wchar_t kMainWindowClass[] = L"XiaoChuangMainWindowV152Local";
+constexpr wchar_t kSingleInstanceName[] = L"MiniWindowBrowser-v1.5.2-Local-SingleInstance";
 #endif
 constexpr wchar_t kSettingsWindowClass[] = L"XiaoChuangSettingsV14";
 constexpr wchar_t kBookmarkWindowClass[] = L"XiaoChuangBookmarksV14";
@@ -3058,7 +3058,7 @@ void Application::AddTrayIcon() {
     trayData_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     trayData_.uCallbackMessage = kTrayMessage;
     trayData_.hIcon = smallIcon_ ? smallIcon_ : largeIcon_;
-    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2-test.4");
+    wcscpy_s(trayData_.szTip, L"小窗浏览器 v1.5.2");
     trayIconAdded_ = Shell_NotifyIconW(NIM_ADD, &trayData_) != FALSE;
     if (trayIconAdded_) {
         trayData_.uVersion = NOTIFYICON_VERSION_4;
@@ -3791,7 +3791,7 @@ LRESULT Application::HandleSettingsMessage(HWND window, UINT message, WPARAM wPa
         }
         if (id == SettingsAbout) {
             MessageBoxW(window,
-                L"小窗浏览器 v1.5.2-test.4\n\n"
+                L"小窗浏览器 v1.5.2\n\n"
                 L"专为单屏玩家打造的 Windows 画中画浏览器\n"
                 L"C++20 / Win32 / WebView2 1.0.4078.44\n\n"
                 L"https://github.com/azurplain/Mini-Window-Browser",

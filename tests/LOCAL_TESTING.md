@@ -1,6 +1,6 @@
-# 小窗浏览器 1.5.2-test.4 本地测试
+# 小窗浏览器 1.5.2 本地测试
 
-当前测试分支从[正式版 1.5.1](../RELEASE_NOTES-1.5.1.md) 分出。使用 02 请求 Window to Visual，保留同代码的 01 作为回退。03 仅保留实验代码。本版本用于本地验证，没有发布。
+[1.5.2](../RELEASE_NOTES-1.5.2.md) 基于 1.5.1，包含 test.1 至 test.4 的改动。发布包采用 02 请求 Window to Visual，实际宿主模式尚未确认。保留同代码的 01 供本地对照和回退。03 仅保留实验代码。
 
 ## test.4 的标签切换与导航保护
 
@@ -60,9 +60,9 @@ pwsh -NoProfile -File tools/Verify-LocalTest.ps1 -IncludeSmokeBuild
 
 02 与 01 分别使用 `WindowToVisual=true` 和 `false`，均使用 `LocalHostTest=true`、`VisualHost=false`、`SmokeTestAsInvoker=false`。不要混用用户目录。启动日志中的 `configured` 表示请求配置结果，`actual=unknown` 表示实际模式缺少可靠的回读证据。参阅[微软宿主说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/windowed-vs-visual-hosting)。
 
-## 正式版 1.5.1 的构建参考
+## 1.5.2 发布包构建参考
 
-以下命令仅用于复现历史标签 `1.5.1` 的正式构建。本地测试使用上面的验证脚本。
+以下命令适用于 `1.5.2` 标签。对照构建使用上面的验证脚本。
 
 在已还原依赖的开发者终端中编译 x64 Release。使用新的独立输出目录，保留默认的混合视觉宿主请求，关闭本地实例和冒烟测试开关。
 

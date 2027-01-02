@@ -15,7 +15,7 @@
 [![WebView2](https://img.shields.io/badge/Microsoft-Edge%20WebView2-0f6cbd?logo=microsoftedge)](https://developer.microsoft.com/microsoft-edge/webview2/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE.txt)
 
-**[下载 v1.5.1 正式版 · Windows x64](https://github.com/azurplain/Mini-Window-Browser/releases/download/1.5.1/Mini-Window-Browser-v1.5.1-x64.zip)** · [查看使用说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/%E7%94%A8%E6%88%B7%E6%89%8B%E5%86%8C.md) · [更新日志](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/CHANGELOG.md) · [反馈问题或建议](https://github.com/azurplain/Mini-Window-Browser/issues)
+**[下载 v1.5.2 · Windows x64](https://github.com/azurplain/Mini-Window-Browser/releases/download/1.5.2/Mini-Window-Browser-v1.5.2-x64.zip)** · [查看使用说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/%E7%94%A8%E6%88%B7%E6%89%8B%E5%86%8C.md) · [更新日志](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/CHANGELOG.md) · [反馈问题或建议](https://github.com/azurplain/Mini-Window-Browser/issues)
 
 </div>
 
@@ -100,22 +100,24 @@
 
 默认按 **`0`** 切换沉浸模式，按 **`9`** 隐藏或显示窗口。快捷键可自行修改。
 
-## [v1.5.1 正式版更新](https://github.com/azurplain/Mini-Window-Browser/releases/tag/1.5.1)
+## [v1.5.2 更新](https://github.com/azurplain/Mini-Window-Browser/releases/tag/1.5.2)
 
-- 切换已有标签时立即记录选中位置，完整配置在后台合并保存。异常结束后，重启时会尝试恢复到上次选中的标签。
-- 修复滚轮切换到触控板时设置页跳行的问题。缩放或恢复窗口时，WebView2 更新失败会按最新状态重试。
-- 切换标签后取消旧页面排队的超时重建，保留手动重建。移入前后实际不透明度相同时停止轮询鼠标。
-- 赞赏面板使用独立绘图缓存，关闭后释放。继续使用完整的 Win32 界面，默认请求 WebView2 混合视觉宿主。
+从 v1.5 升级会同时获得 v1.5.1 的改进，已有 v1.5.1 可直接升级。
+
+- **标签切换**  连按 Ctrl+Tab 或 Ctrl+Shift+Tab 时按次计算目标，减少中间页面加载和标签栏重绘。旧页面迟到的跳转不再提前结束新页面的等待。
+- **设置页**  改善连续滚动与滚轮、触控板交替使用时的定位。用顶部导航跳到某个分组后，调整窗口大小或切换缩放比例时尽量保留该分组的位置。
+- **保存与恢复**  合并后台配置写入，短暂写入失败时自动重试。程序意外结束后，会尝试恢复选中的标签、普通窗口位置与尺寸、无缝最大化状态和平时不透明度。
+- **网页与资源占用**  缩放、隐藏或恢复时，网页视图更新失败会按最新状态有限重试。减少无效的鼠标轮询，关闭赞赏面板时释放专用绘图缓存。
 
 感谢 [Floatingcloud01](https://github.com/Floatingcloud01) 在 [PR #27](https://github.com/azurplain/Mini-Window-Browser/pull/27) 中提供地址栏全选修复。
 
-详细记录请查看 [CHANGELOG.md](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/CHANGELOG.md)。
+详细记录请查看 [CHANGELOG.md](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/CHANGELOG.md)。
 
 ## 快速开始
 
 **系统要求：** Windows 10／11（推荐 x64），以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-1. 在 **[最新正式版](https://github.com/azurplain/Mini-Window-Browser/releases/latest)** 下载 `Mini-Window-Browser-v1.5.1-x64.zip`。
+1. 在 **[v1.5.2 发布页](https://github.com/azurplain/Mini-Window-Browser/releases/tag/1.5.2)** 下载 `Mini-Window-Browser-v1.5.2-x64.zip`。
 2. 完整解压到可写目录，确保 `XiaoChuang.exe` 和 `WebView2Loader.dll` 位于同一文件夹。
 3. 双击 `XiaoChuang.exe`，默认以当前用户权限运行。
 4. 把小窗放到合适的位置，访问网页；按 `0` 体验鼠标穿透，或进入设置调整布局与快捷键。
@@ -147,36 +149,37 @@
 ## 设置、日志与隐私
 
 - `config.ini`：保存窗口设置、书签、场景预设与标签信息。
-- `config.ini.selection` 保存选中位置与标签列表校验值，大小为 32 字节。正常退出后迁移设置无需复制它。
+- `config.ini.selection` 保存选中位置与标签列表校验值，大小为 32 字节。
+- `config.ini.window` 保存普通窗口的位置和尺寸、无缝最大化状态、平时不透明度及校验信息，大小为 96 字节。正常退出后无需迁移这两份恢复记录。
 - `XiaoChuang.exe.WebView2/`：WebView2 用户数据目录，通常包含缓存、Cookie 与网站登录状态。
 - `logs/`：按 UTC 日期保存运行事件。点击“设置 → 日志与诊断 → 打开日志文件夹”查看；日志**默认不记录**网址、搜索词、网页标题、输入内容、密码或 Cookie，也不会被小窗自动上传。
-- 更换版本前请备份个人配置与 WebView2 数据；正式 ZIP 不包含任何开发者个人数据或测试缓存。
+- 更换版本前请正常退出并备份个人配置与 WebView2 数据。发布包不含个人数据或测试缓存。
 
-## 从 v1.5.1 源码构建
+## 从 v1.5.2 源码构建
 
-请使用 [1.5.1 标签](https://github.com/azurplain/Mini-Window-Browser/tree/1.5.1) 对应的源码。默认分支与正式版的代码进度不同。
+请使用 [1.5.2 标签](https://github.com/azurplain/Mini-Window-Browser/tree/1.5.2) 对应的源码。默认分支与发布标签的代码进度可能不同。
 
 项目使用 **C++20 / Win32 / Microsoft Edge WebView2**，采用原生 Windows 桌面架构。
 
 请安装带 MSVC v145 和 Windows SDK 的 Visual Studio C++ 桌面开发工具，并在开发者终端中还原 NuGet 依赖。
 
 ```powershell
-git clone --branch 1.5.1 https://github.com/azurplain/Mini-Window-Browser.git
+git clone --branch 1.5.2 https://github.com/azurplain/Mini-Window-Browser.git
 Set-Location Mini-Window-Browser
 nuget restore .\packages.config -PackagesDirectory .\packages
 msbuild .\小窗.slnx /m /t:Rebuild /p:Configuration=Release /p:Platform=x64
 ```
 
-运行 `x64/Release/XiaoChuang.Tests.exe` 进行核心测试。宿主对照与离屏检查见[本地验证说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/tests/LOCAL_TESTING.md)。
+运行 `x64/Release/XiaoChuang.Tests.exe` 进行核心测试。宿主对照与离屏检查见[本地验证说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/tests/LOCAL_TESTING.md)。
 
 主要模块在 `src/` 中，包括 `Application`、`WindowModeController`、`HotkeyManager`、`InputGuard`、`MediaBridge`、`ConfigStore`、`LogStore` 与 `WebViewZoom`。
 
 ## 文档与参与
 
-- [使用说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/%E7%94%A8%E6%88%B7%E6%89%8B%E5%86%8C.md)：安装、窗口操作、场景预设、视频控制、日志与常见问题。
-- [更新日志](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/CHANGELOG.md)：历次功能更新、修复和兼容性说明。
+- [使用说明](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/%E7%94%A8%E6%88%B7%E6%89%8B%E5%86%8C.md)：安装、窗口操作、场景预设、视频控制、日志与常见问题。
+- [更新日志](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/CHANGELOG.md)：历次功能更新、修复和兼容性说明。
 - [问题反馈与功能建议](https://github.com/azurplain/Mini-Window-Browser/issues)：反馈时建议附上复现步骤；需要日志时请先检查隐私。
-- [第三方组件许可](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.1/THIRD_PARTY_NOTICES.txt)：WebView2 和 WIL 的相关声明。
+- [第三方组件许可](https://github.com/azurplain/Mini-Window-Browser/blob/1.5.2/THIRD_PARTY_NOTICES.txt)：WebView2 和 WIL 的相关声明。
 
 欢迎为日常办公、学习、娱乐和游戏等真实场景提出建议。小窗浏览器会继续围绕**快捷、可控、不妨碍主任务的网页悬浮体验**改进。
 

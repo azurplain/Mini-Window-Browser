@@ -2357,7 +2357,7 @@ void TestScriptResultDecoding() {
           L"运行时版本只保留四段纯数字");
     const auto runtime = HostLogFields(true, true, L"159.0.4402.78 beta",
         RenderMode::AutomaticGpu, RenderMode::SoftwareCompatibility);
-    Check(runtime == std::string("version=1.5.2-test.4 request=") + kHostRequest +
+    Check(runtime == std::string("version=1.5.2 request=") + kHostRequest +
           " configured=1 actual=unknown ready=1 runtime=159.0.4402.78 render=auto_gpu selected_render=software" &&
           HostLogFields(false, false, L"secret", RenderMode::AutomaticGpu, RenderMode::AutomaticGpu)
               .find("configured=0 actual=unknown ready=0 runtime=unknown") != std::string::npos,

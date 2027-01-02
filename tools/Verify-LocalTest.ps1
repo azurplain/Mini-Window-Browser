@@ -73,9 +73,9 @@ foreach ($variant in 'B','A') {
             $isHybrid = $variant -eq 'B'
             $id = if ($isHybrid) { 'LocalB' } else { 'Local' }
             $product = $info.ProductVersion
-            if ($product -ne '1.5.2-test.4') { throw "Unexpected product $product" }
-            $numeric = '1.5.2.4'
-            if ($info.FileVersion -ne $numeric -or !$info.IsPreRelease -or
+            if ($product -ne '1.5.2') { throw "Unexpected product $product" }
+            $numeric = '1.5.2.0'
+            if ($info.FileVersion -ne $numeric -or $info.IsPreRelease -or
                 !$wide.Contains("MiniWindowBrowser-v$product-$id-SingleInstance") -or
                 !$wide.Contains('XiaoChuang.exe.WebView2') -or
                 !$wide.Contains('COREWEBVIEW2_FORCED_HOSTING_MODE') -or
